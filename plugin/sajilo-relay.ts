@@ -114,6 +114,47 @@ function logActivity(line: string): void {
   }
 }
 
+// Rolling quota quiet period.
+//
+// The gateway's free window is a rolling clock: a 429 while it is closed
+// reports a refill roughly an hour out, and every request sent during that
+// time pushes the deadline out again. Rotating a tunnel or minting a new
+// identity cannot move it (all of them report the same clock), so the only
+// way the window drains is to send NOTHING upstream until the deadline. The
+// quiet deadline is persisted next to the activity log so a relay restart
+// does not lose it.
+const QUIET_FILE =
+  env("RELAY_QUIET_FILE") ??
+  `${ACTIVITY_LOG.replace(/[^/]*$/, "")}quota-quiet-until`
+let quotaQuietUntil = 0
+try {
+  const saved = Number(readFileSync(QUIET_FILE, "utf8").trim())
+  if (Number.isFinite(saved) && saved > Date.now()) quotaQuietUntil = saved
+} catch {
+  /* no quiet deadline saved yet */
+}
+function quietRemainingSeconds(): number {
+  return Math.max(0, Math.ceil((quotaQuietUntil - Date.now()) / 1000))
+}
+function setQuotaQuietUntil(untilMs: number): void {
+  if (untilMs <= quotaQuietUntil) return
+  quotaQuietUntil = untilMs
+  try {
+    writeFileSync(QUIET_FILE, String(untilMs))
+  } catch {
+    /* best effort - the in-memory gate still holds */
+  }
+}
+function clearQuotaQuiet(): void {
+  if (quotaQuietUntil === 0) return
+  quotaQuietUntil = 0
+  try {
+    writeFileSync(QUIET_FILE, "0")
+  } catch {
+    /* ignore */
+  }
+}
+
 // The plugin wrapper is only used inside the opencode runtime, but this file
 // is also imported by the standalone runner (bun), which has no @opencode/plugin
 // package. A plain object is all the runtime needs - Plugin.define() is only a
@@ -263,6 +304,7 @@ function currentModelList(): ModelList {
 }
 
 async function refreshCatalogue(port?: number): Promise<boolean> {
+  if (quietRemainingSeconds() > 0) return false
   if (catalogueInFlight) return catalogueInFlight
   catalogueInFlight = (async () => {
     const url = catalogueUrl()
@@ -3445,6 +3487,10 @@ function startServer(): void {
             harness: env("RELAY_HARNESS")?.toLowerCase() === "caller" ? "caller" : "sajilo",
             tools: env("RELAY_TOOLS")?.toLowerCase() === "caller" ? "caller" : "sajilo",
             auth: TOKEN ? "token" : "open",
+            // The rolling free window is closed and the relay is sending
+            // nothing upstream until this clock runs out (see QUIET_FILE).
+            quietUntil: quotaQuietUntil || null,
+            quietSeconds: quietRemainingSeconds(),
             // The egress legs, in the order the relay climbs them. The first
             // one is shared with the rest of the machine, the second is this
             // instance's own tunnel (a bucket of its own), the last is the
@@ -3632,7 +3678,13 @@ function startServer(): void {
           logActivity(
             `[${new Date().toISOString()}] QUARANTINE-CLEAR ${leg ?? "all"}: cleared ${cleared.length ? cleared.join(",") : "nothing"}`,
           )
-          return Response.json({ ok: true, leg: leg ?? null, cleared, spent: [...spentLegs.keys()] })
+          return Response.json({
+            ok: true,
+            leg: leg ?? null,
+            cleared,
+            spent: [...spentLegs.keys()],
+            quietSeconds: quietRemainingSeconds(),
+          })
         }
         // Two ways in, so any OpenAI-compatible client works out of the box:
         //   /openai/v1/...  the canonical path
@@ -3965,6 +4017,46 @@ function startServer(): void {
           // the same one is not a reset: the quota bucket did not change, so
           // the window that comes back is the old window.
           let mintChanged = false
+          // A far-off refill means the whole free window is closed. Do not
+          // rotate, mint or probe upstream while it is quiet: those requests
+          // only push the rolling window out again.
+          const QUIET_MIN_SECONDS = Math.max(
+            60,
+            Number(env("RELAY_QUIET_MIN_SECONDS") ?? 300) || 300,
+          )
+          const quietNow = quietRemainingSeconds()
+          if (quietNow > 0) {
+            quotaDrought = true
+            logActivity(
+              `[${new Date().toISOString()}] QUOTA-QUIET incoming request: the free window is quiet for another ${quietNow}s - answering without touching the gateway`,
+            )
+            return new Response(
+              JSON.stringify({
+                error: `sajilo-relay: free window is quiet for ${quietNow}s - retry when it refills`,
+                retry: true,
+                retryAfterSeconds: quietNow,
+                model: requestedModel,
+              }),
+              {
+                status: 503,
+                headers: {
+                  "content-type": "application/json",
+                  "retry-after": String(quietNow),
+                  ...(requestedModel ? { "x-sajilo-model": requestedModel } : {}),
+                },
+              },
+            )
+          }
+          // The quiet deadline elapsed. Take a short single-flight probe
+          // lease so a stampede of waiting clients cannot all reach the
+          // gateway at the same instant and slide the rolling window again:
+          // one request probes, every other incoming request stays local
+          // until the probe answers 200 (clears quiet) or 429 (sets the
+          // gateway's own new clock), or the lease runs out.
+          setQuotaQuietUntil(Date.now() + 60_000)
+          logActivity(
+            `[${new Date().toISOString()}] QUOTA-PROBE quiet window elapsed - one request probes upstream (60s lease for the rest)`,
+          )
           outer: while (true) {
             if (
               Date.now() - spinStarted >
@@ -4025,15 +4117,23 @@ function startServer(): void {
                     `[${new Date().toISOString()}] SPIN 429 via the ${egress} egress (${wanted}): that bucket is drained - trying the next egress`,
                   )
                   if (!drainedEgress.includes(egress)) drainedEgress.push(egress)
-                  const legRefill = retryAfterSeconds(resp.headers.get("retry-after"))
+                  // The gateway puts the refill clock in the BODY, not the
+                  // Retry-After header, so read the 429 body to see it. Use a
+                  // clone so the LAST leg's 429 is still readable below: the
+                  // drought handler needs its body for the clock and the
+                  // quota-error check.
+                  const legBody = await resp.clone().text().catch(() => "")
+                  const legRefill =
+                    retryAfterSeconds(resp.headers.get("retry-after")) ||
+                    refillSecondsFromBody(legBody)
                   if (legRefill > 0) drainedRefills.set(egress, legRefill)
                   // This bucket is drained too: quarantine it (the ladder
-                  // will not start with it again) and refill it in the
-                  // background. Without this the ladder keeps coming back
-                  // to the same empty bucket on every attempt.
+                  // will not start with it again). A long refill means the
+                  // whole window is closed, so do NOT start a background
+                  // rotation that would only send more requests into it.
                   const wasSpent = isLegSpent(egress)
                   markLegSpent(egress, legRefill)
-                  if (!wasSpent) refillSpentLeg(egress)
+                  if (!wasSpent && legRefill < QUIET_MIN_SECONDS) refillSpentLeg(egress)
                   // The LAST leg keeps its 429: fall out of the ladder with it
                   // so the handler below runs. That handler is the one that
                   // sets quotaDrought (which starts the background rotate AND
@@ -4116,6 +4216,12 @@ function startServer(): void {
               droughtRotations = 0
               nextDroughtRotationAt = 0
               legDrainStrikes.delete(lastEgress)
+              if (quotaQuietUntil) {
+                clearQuotaQuiet()
+                logActivity(
+                  `[${new Date().toISOString()}] QUOTA-OPEN the free window answered HTTP 200 - quiet deadline cleared`,
+                )
+              }
               break outer
             }
             const errBody = await resp.text().catch(() => "<unreadable>")
@@ -4160,6 +4266,19 @@ function startServer(): void {
               // The window is empty: the background rotation starts (and keeps
               // going until a request serves).
               quotaDrought = true
+              // A long refill from a full pass over the ladder means the free
+              // window itself is closed (every leg shares the same clock).
+              // Every request sent now extends that rolling window, so go
+              // quiet until it refills instead of rotating/minting/spinning.
+              if (refillIn >= QUIET_MIN_SECONDS) {
+                markLegSpent(lastEgress, refillIn)
+                const until = Date.now() + (refillIn + 5) * 1000
+                setQuotaQuietUntil(until)
+                logActivity(
+                  `[${new Date().toISOString()}] QUOTA-QUIET the free window is closed for ${refillIn}s - pausing all upstream attempts, rotations and mints until ${new Date(until).toISOString()} (requests now answer locally with that clock)`,
+                )
+                break outer
+              }
               const remaining = spinCeiling - (Date.now() - spinStarted)
               if (remaining <= 0) break outer
               // The gateway told us when the window refills. If that is soon
@@ -4553,22 +4672,38 @@ function startServer(): void {
               // being re-registered in the background, so the retry comes back
               // in seconds and lands on whatever bucket was minted last.
               const busyRetry = Math.max(1, Number(env("RELAY_BUSY_RETRY_SECONDS") ?? 5) || 5)
-              const refill = KEEP_ROTATING
-                ? busyRetry
-                : nextRefillIn > 0
-                  ? Math.min(nextRefillIn, 3600)
-                  : 5
-              const retryIn = KEEP_ROTATING || resetPending ? Math.min(refill, 30) : refill
+              const quietFor = quietRemainingSeconds()
+              const refill =
+                quietFor > 0
+                  ? quietFor
+                  : KEEP_ROTATING
+                    ? busyRetry
+                    : nextRefillIn > 0
+                      ? Math.min(nextRefillIn, 7200)
+                      : 5
+              const retryIn =
+                quietFor > 0
+                  ? quietFor
+                  : KEEP_ROTATING || resetPending
+                    ? Math.min(refill, 30)
+                    : refill
               headers.set("retry-after", String(retryIn))
               if (requestedModel) headers.set("x-sajilo-model", requestedModel)
               logActivity(
-                `[${new Date().toISOString()}] ANSWER 503 (the 429 is not passed on: the limit is being reset${resetPending ? " and a reset is still in flight" : ""}, and the caller is asked to retry in ${retryIn}s${KEEP_ROTATING ? " - the tunnels keep rotating meanwhile" : ""})`,
+                `[${new Date().toISOString()}] ANSWER 503 (${
+                  quietFor > 0
+                    ? `the free window is quiet for ${quietFor}s - no upstream attempts until it refills`
+                    : `the 429 is not passed on: the limit is being reset${resetPending ? " and a reset is still in flight" : ""}, and the caller is asked to retry in ${retryIn}s${KEEP_ROTATING ? " - the tunnels keep rotating meanwhile" : ""}`
+                })`,
               )
               return new Response(
                 JSON.stringify({
-                  error: KEEP_ROTATING
-                    ? "sajilo-relay: still rotating egresses - retrying"
-                    : "sajilo-relay: the free window is being re-established - retry when it says",
+                  error:
+                    quietFor > 0
+                      ? `sajilo-relay: free window is quiet for ${quietFor}s - retry when it refills`
+                      : KEEP_ROTATING
+                        ? "sajilo-relay: still rotating egresses - retrying"
+                        : "sajilo-relay: the free window is being re-established - retry when it says",
                   retry: true,
                   retryAfterSeconds: retryIn,
                   model: requestedModel,
@@ -4992,6 +5127,7 @@ function startLegHunt(): void {
     // A real drought belongs to the reactive hunter: it is already rotating,
     // and probing an empty window only spends requests to learn nothing.
     if (quotaDrought) return
+    if (quietRemainingSeconds() > 0) return
     // ONE leg per tick, round robin. Probing all four every tick would cost
     // four times as much for the same information: at a 5 minute tick this
     // way every leg is still re-verified every ~20 minutes, for 12 requests
@@ -5057,6 +5193,9 @@ function startKeepRotating(): void {
   const every = Math.max(5_000, Number(env("RELAY_KEEP_ROTATING_MS") ?? 20_000) || 20_000)
   const tick = () => {
     if (!quotaDrought) return
+    // The rolling free window is quiet: rotating or minting would only send
+    // more requests into it and push it out again.
+    if (quietRemainingSeconds() > 0) return
     // Wide enough apart once rotation has proved useless for a while. The
     // timer still ticks at RELAY_KEEP_ROTATING_MS - this only decides
     // whether THIS tick is allowed to rotate anything.
@@ -5239,7 +5378,7 @@ function startWatchdog(): void {
  * server and clears the takeover timer. The caller is the plugin's setup()
  * (the runtime calls what setup returns on unload) or the standalone runner.
  */
-export async function startRelay(): Promise<(() => Promise<void>) | undefined> {
+export async function startRelay(opts?: { embedded?: boolean }): Promise<(() => Promise<void>) | undefined> {
   {
     // Every instance writes this, whether it binds or adopts the port: the
     // doctor uses the last marker as the start of the window it judges.
@@ -5248,6 +5387,23 @@ export async function startRelay(): Promise<(() => Promise<void>) | undefined> {
     )
     if (env("RELAY_ENABLED", "BUN_RELAY") === "0") return
     if (server) return
+
+    // An embedded copy inside an opencode TUI must never race the systemd
+    // service for the port, nor serve with the TUI's reduced environment
+    // (only WARP_PROXY_PORT, missing the alt/alt2/reserve tunnels). When the
+    // service unit is installed, IT is the relay: the plugin only points the
+    // runtime at 127.0.0.1:PORT and steps aside. Without the unit (Windows,
+    // macOS, non-systemd Linux) the embedded relay still starts as before.
+    if (
+      opts?.embedded &&
+      existsSync("/etc/systemd/system/sajilo-relay.service")
+    ) {
+      mergeRuntimeConfig(PORT)
+      logActivity(
+        `[${new Date().toISOString()}] RELAY-EMBEDDED skip pid=${process.pid}: systemd unit owns the relay on 127.0.0.1:${PORT}`,
+      )
+      return
+    }
 
     // Adopt-or-degrade: another opencode process may already own the port
     // with a healthy relay. Binding again would throw "Failed to start
@@ -5404,6 +5560,8 @@ export default define({
     // Hand the cleanup back: the runtime calls whatever setup() returns when
     // the plugin is unloaded, and without it the old build keeps holding the
     // port after a reload.
-    return await startRelay()
+    // Embedded in an opencode TUI: on a systemd install startRelay() steps
+    // aside for sajilo-relay.service; elsewhere it serves as before.
+    return await startRelay({ embedded: true })
   },
 })
