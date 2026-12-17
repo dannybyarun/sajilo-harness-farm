@@ -553,6 +553,12 @@ next - and when it does reset, it rotates the leg that answered 429, not a
 tunnel that was fine. Rotating a different tunnel would move a bucket nobody
 is riding and leave the drained one exactly where it was.
 
+To run more than the standard three legs, raise `SAJILO_TUNNEL_SLOTS` and
+name the extra proxies in `SAJILO_RELAY_PROXY_ALTS` (comma-separated) with
+their slot ids in `SAJILO_RELAY_PROXY_ALT_SLOTS`. They join the ladder as
+`alt2`, `alt3`, ... after the primary and `alt`, while the reserve stays out
+of the ladder until a serving leg is drained.
+
 The identity has the same per-slot isolation: each owned slot has its own
 session/project pair (`live-session-slot-N.txt` / `live-project-slot-N.txt`),
 and a drained slot gets its tunnel rotated **and** its pair re-minted through
@@ -1092,6 +1098,8 @@ file.
 | `SAJILO_NO_DOWNLOAD` | `1` = never download a runtime, fail instead |
 | `SAJILO_FORCE_DOWNLOAD` | `1` = ignore the installed runtime, fetch a private one into the instance |
 | `SAJILO_RELAY_PROXY` | the proxy for the tunnel leg of the egress ladder (default: the ambient `HTTPS_PROXY`) |
+| `SAJILO_RELAY_PROXY_ALTS` | comma-separated extra tunnel proxies for a larger farm; they join the ladder as `alt2`, `alt3`, ... |
+| `SAJILO_RELAY_PROXY_ALT_SLOTS` | comma-separated slot ids matching `SAJILO_RELAY_PROXY_ALTS` (defaults to 1, 2, ... when omitted) |
 | `SAJILO_RELAY_DIRECT_PROXY` | an explicit proxy for the direct leg - one that connects directly (the opencode-warp stack's `egress-proxy.py --upstream direct`). The relay starts it if it is not running. Without it the direct leg stays in the tunnel on Bun < 1.4, because `NO_PROXY` is ignored there |
 | `SAJILO_RELAY_FALLBACK_MODEL` | `auto` (the three strong free models: **glm, deepseek, mimo**), or a comma-separated list: when the requested model is spent for the whole account, another model answers instead of stalling until the window rolls over. The requested model is always tried first and for as long as it can, and the response says which model served (`x-sajilo-model`). Set it to empty to turn the fallback off |
 | `SAJILO_RELAY_KEEP_WORKING_MS` | how long the relay keeps working on one request - waiting out refills, resetting the identity, rotating the egress - before it answers a retryable 503 (default 240000; Bun's idle cap is 255 s, so a longer hold would have its socket cut) |
