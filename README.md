@@ -1085,7 +1085,7 @@ file.
 | env | effect |
 |---|---|
 | `SAJILO_ROOT` | where the instance lives (default `~/.sajilo`) |
-| `SAJILO_RELAY_PORT` | the relay's port (default 43915) |
+| `SAJILO_RELAY_PORT` | the relay's port (default 43915; `sajilo` reads `SAJILO_RELAY_PORT` from the installed `state/relay.env` first when present, then explicit env, then default) |
 | `SAJILO_TUNNEL_PORT` | the tunnel's proxy port (default 40005) |
 | `SAJILO_TUNNEL_SLOTS` | how many tunnels this instance runs at once (default 1). Each one is a registration, a port and an exit IP of its own - see "The tunnel farm" |
 | `SAJILO_BIN` | the runtime binary to use (default: the pinned opencode) |
