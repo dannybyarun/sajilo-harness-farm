@@ -604,29 +604,73 @@ const VERSION = env("RELAY_UA_VERSION") ?? "2.2.6"
 // session id: the gateway binds session -> project at admission time.
 const PROJECT_FILE = `${RESOURCES_DIR}/live-project.txt`
 const PROJECT_FALLBACK = "0581581e6cea524014dea5de9d1d314c6cae1439"
-
-function projectID(): string {
-  try {
-    const p = readFileSync(PROJECT_FILE, "utf8").trim()
-    if (/^[0-9a-f]{40}$/.test(p)) return p
-  } catch {
-    /* fall through */
-  }
-  return PROJECT_FALLBACK
-}
 // Session id that the gateway already accepted; kept as a constant because
-// fresh ids are rejected. Rotatable via /root/.config/opencode/plugin/
-// resources/live-session.txt when needed (trim trailing whitespace).
+// fresh ids are rejected. Rotatable via resources/live-session.txt when needed
+// (trim trailing whitespace).
 const SESSION_FILE = `${RESOURCES_DIR}/live-session.txt`
+const SESSION_FALLBACK = "ses_e3c4dddccffefa1fMFnT0oQZo2"
 
-function sessionID(): string {
+/**
+ * The quota bucket is an exit IP AND a session/project pair. Every owned
+ * tunnel slot therefore gets its OWN pair, stored next to the legacy global
+ * pair as live-session-slot-N.txt / live-project-slot-N.txt. A 429 on one
+ * slot rotates that slot and mints that slot's pair - the other slots keep
+ * their identities untouched. Shared/non-owned legs and the direct leg use
+ * the legacy pair under the key "default".
+ */
+type IdentityKey = string
+
+function identityKeyForSlot(slot: number | null | undefined): IdentityKey {
+  return slot === null || slot === undefined ? "default" : `slot-${slot}`
+}
+
+function identityKeyForLeg(leg?: Egress): IdentityKey {
+  if (!leg) return "default"
+  const l = egressLegByName(leg)
+  return l?.owned && l.slot !== null ? identityKeyForSlot(l.slot) : "default"
+}
+
+function identityFiles(key: IdentityKey): { session: string; project: string } {
+  if (key === "default") return { session: SESSION_FILE, project: PROJECT_FILE }
+  const safe = key.replace(/[^A-Za-z0-9_-]/g, "_")
+  return {
+    session: `${RESOURCES_DIR}/live-session-${safe}.txt`,
+    project: `${RESOURCES_DIR}/live-project-${safe}.txt`,
+  }
+}
+
+function readPairFor(key: IdentityKey): { session: string; project: string } | null {
+  const files = identityFiles(key)
   try {
-    const s = readFileSync(SESSION_FILE, "utf8").trim()
-    if (s.startsWith("ses_")) return s
+    const session = readFileSync(files.session, "utf8").trim()
+    const project = readFileSync(files.project, "utf8").trim()
+    if (session.startsWith("ses_") && /^[0-9a-f]{40}$/.test(project)) {
+      return { session, project }
+    }
   } catch {
     /* fall through */
   }
-  return "ses_e3c4dddccffefa1fMFnT0oQZo2"
+  return null
+}
+
+function identityPair(key: IdentityKey = "default"): { session: string; project: string } {
+  const own = readPairFor(key)
+  if (own) return own
+  if (key !== "default") {
+    // A slot that has not minted its own pair yet rides the legacy pair; its
+    // first refill/mint writes only that slot's files.
+    const inherited = readPairFor("default")
+    if (inherited) return inherited
+  }
+  return { session: SESSION_FALLBACK, project: PROJECT_FALLBACK }
+}
+
+function projectID(key: IdentityKey = "default"): string {
+  return identityPair(key).project
+}
+
+function sessionID(key: IdentityKey = "default"): string {
+  return identityPair(key).session
 }
 
 function traceIds(): { b3: string; traceparent: string } {
@@ -1101,10 +1145,14 @@ type ResetResult = {
   ok: boolean
   session: string
   note: string
+  identity?: IdentityKey
 }
 
-let resetInFlight: Promise<ResetResult> | null = null
-let lastResetAt = 0
+// A reset is per IDENTITY too: a slot that is already rotating/minting must
+// not swallow a sibling slot's reset (that would leave the sibling's drained
+// bucket in place), and a storm of 429s on ONE slot still shares one reset.
+const resetInFlight = new Map<IdentityKey, Promise<ResetResult>>()
+const lastResetAt = new Map<IdentityKey, number>()
 
 // A reset is expensive (it spawns a real opencode run), so a storm of 429s
 // shares ONE reset instead of starting one each.
@@ -1300,8 +1348,8 @@ async function performEgressRotation(reason: string, leg?: Egress): Promise<bool
  * request stalls. So it runs in the background while the caller retries the
  * model against the fresh EGRESS.
  */
-async function performMint(reason: string): Promise<ResetResult> {
-  const before = sessionID()
+async function performMint(reason: string, key: IdentityKey = "default"): Promise<ResetResult> {
+  const before = sessionID(key)
   const RESCUE_LOG = env("RELAY_RESCUE_LOG") ?? "/tmp/sajilo/rescue.log"
   const transcript = (line: string) => {
     try {
@@ -1314,39 +1362,44 @@ async function performMint(reason: string): Promise<ResetResult> {
   try {
     // Mint a fresh pair. FORCED: the whole point of a reset is a fresh quota
     // bucket, so the mint cooldown must not skip it.
-    const minted = await mintOnce(undefined, true)
-    transcript(`mint -> ${JSON.stringify(minted).slice(0, 300)}`)
+    const minted = await mintOnce(undefined, true, key)
+    transcript(`mint[${key}] -> ${JSON.stringify(minted).slice(0, 300)}`)
     // A mint that was already running returns {"skipped":"in-flight"} - wait
-    // for it to land, because that mint IS the reset.
+    // for THAT identity's mint to land, because that mint IS the reset.
     if ((minted as { skipped?: string }).skipped === "in-flight") {
-      for (let i = 0; i < 60 && sessionID() === before; i++) {
-        await Bun.sleep(1_000)
+      const pending = mintInFlight.get(key)
+      if (pending) {
+        await pending.catch(() => ({}))
+      } else {
+        for (let i = 0; i < 60 && sessionID(key) === before; i++) {
+          await Bun.sleep(1_000)
+        }
       }
-      transcript(`waited for the in-flight mint -> session ${sessionID()}`)
+      transcript(`waited for the in-flight mint[${key}] -> session ${sessionID(key)}`)
     }
-    const after = sessionID()
+    const after = sessionID(key)
     const changed = after !== before && !!after
     logActivity(
-      `[${new Date().toISOString()}] RESET ${changed ? "landed" : "did NOT change the identity"} (${reason}): ` +
+      `[${new Date().toISOString()}] RESET ${changed ? "landed" : "did NOT change the identity"} (${reason}, ${key}): ` +
         `session ${before} -> ${after}`,
     )
     return {
       ok: changed,
       session: after,
+      identity: key,
       note: changed
-        ? "fresh identity"
+        ? `fresh identity (${key})`
         : `the mint did not change the identity (${JSON.stringify(minted).slice(0, 160)})`,
     }
   } catch (e) {
-    transcript(`mint failed: ${String(e).slice(0, 300)}`)
-    return { ok: false, session: sessionID(), note: String(e).slice(0, 300) }
+    transcript(`mint[${key}] failed: ${String(e).slice(0, 300)}`)
+    return { ok: false, session: sessionID(key), identity: key, note: String(e).slice(0, 300) }
   }
 }
 
-// The two legs, shared between the requests that hit the same wall: a storm
-// of 429s must not spawn one rotation or one opencode run each.
-let egressInFlight: Promise<boolean> | null = null
-let identityMintInFlight: Promise<ResetResult> | null = null
+// One in-flight mint PER IDENTITY. A drained slot mints only its own pair;
+// other slots keep serving and can mint independently.
+const identityMintInFlight = new Map<IdentityKey, Promise<ResetResult>>()
 
 // The rotations that are running right now, per leg. A rotation takes the
 // tunnel DOWN for a few seconds, so they are serialized: one at a time, one
@@ -1419,33 +1472,50 @@ function rotateLeg(leg: Egress, reason: string): Promise<boolean> {
 function refillSpentLeg(leg: Egress): void {
   const l = egressLegByName(leg)
   if (!l || !l.owned || l.slot === null) return
-  if (pendingRotations.has(leg)) return // a refill is already running
-  void rotateLeg(leg, `refill-${leg}`).then((ok) => {
-    if (ok) {
-      logActivity(
-        `[${new Date().toISOString()}] REFILL the ${leg} bucket: a new exit IP is back in the ladder`,
-      )
-    }
-  })
+  const key = identityKeyForSlot(l.slot)
+  if (!pendingRotations.has(leg)) {
+    // a refill rotation is not already running
+    void rotateLeg(leg, `refill-${leg}`).then((ok) => {
+      if (ok) {
+        logActivity(
+          `[${new Date().toISOString()}] REFILL the ${leg} bucket: a new exit IP is back in the ladder`,
+        )
+      }
+    })
+  }
+  // A bucket is an exit IP AND a session/project pair, so a drained slot
+  // mints a fresh pair of its own alongside the rotation. It never touches
+  // the legacy/global pair or a sibling slot's files.
+  if (!identityMintInFlight.has(key)) {
+    logActivity(
+      `[${new Date().toISOString()}] REFILL-MINT ${key}: minting a fresh identity for the ${leg} slot (the other slots keep theirs)`,
+    )
+    void mintIdentity(`refill-${leg}`, key)
+      .then((r) => {
+        logActivity(
+          `[${new Date().toISOString()}] REFILL-MINT ${key} ${r.ok ? "landed: a new session/project pair is pinned for this slot" : `did not change the identity (${r.note.slice(0, 120)})`}`,
+        )
+      })
+      .catch(() => {})
+  }
 }
 
 function rotateEgress(reason: string, leg?: Egress): Promise<boolean> {
-  if (egressInFlight) return egressInFlight
   const target = leg ?? rotationTarget([])
   if (!target) return Promise.resolve(false)
-  const p = rotateLeg(target, reason).finally(() => {
-    if (egressInFlight === p) egressInFlight = null
-  })
-  egressInFlight = p
-  return p
+  // rotateLeg already shares an in-flight rotation PER LEG. A global share
+  // here was wrong for a farm: a 429 on slot 1 must rotate slot 1, not ride
+  // slot 0's rotation and leave its own drained tunnel in place.
+  return rotateLeg(target, reason)
 }
 
-function mintIdentity(reason: string): Promise<ResetResult> {
-  if (identityMintInFlight) return identityMintInFlight
-  const p = performMint(reason).finally(() => {
-    if (identityMintInFlight === p) identityMintInFlight = null
+function mintIdentity(reason: string, key: IdentityKey = "default"): Promise<ResetResult> {
+  const running = identityMintInFlight.get(key)
+  if (running) return running
+  const p = performMint(reason, key).finally(() => {
+    if (identityMintInFlight.get(key) === p) identityMintInFlight.delete(key)
   })
-  identityMintInFlight = p
+  identityMintInFlight.set(key, p)
   return p
 }
 
@@ -1534,37 +1604,42 @@ function startParentGuard(): void {
  * retry - the egress-unreachable repair.
  */
 function startReset(reason: string, leg?: Egress): Promise<ResetResult> {
+  const target = leg ?? rotationTarget([])
+  const key = identityKeyForLeg(target)
   if (env("RELAY_AUTOMINT") === "0") {
     return Promise.resolve({
       ok: false,
-      session: sessionID(),
+      session: sessionID(key),
+      identity: key,
       note: "disabled (SAJILO_RELAY_AUTOMINT=0)",
     })
   }
-  // Share the reset that is already running: a storm of 429s must not spawn
-  // one opencode run each.
-  if (resetInFlight) return resetInFlight
-  const cooldownLeft = RESET_COOLDOWN_MS - (Date.now() - lastResetAt)
+  // Share the reset that is already running FOR THIS IDENTITY: a storm of
+  // 429s on one slot must not spawn one opencode run each, and a reset on
+  // another slot must not stand in for this one.
+  const running = resetInFlight.get(key)
+  if (running) return running
+  const cooldownLeft = RESET_COOLDOWN_MS - (Date.now() - (lastResetAt.get(key) ?? 0))
   if (cooldownLeft > 0) {
     // A reset landed a moment ago and the window is still empty, so the
     // cooldown must NOT become a give-up: wait it out and then really reset.
     // Handing the caller an error here is exactly what we promised not to
     // do.
-    return Bun.sleep(cooldownLeft).then(() => startReset(reason))
+    return Bun.sleep(cooldownLeft).then(() => startReset(reason, target))
   }
-  lastResetAt = Date.now()
+  lastResetAt.set(key, Date.now())
   const p = (async () => {
-    await rotateEgress(reason, leg)
-    return await mintIdentity(reason)
+    await rotateEgress(reason, target)
+    return await mintIdentity(reason, key)
   })()
-  resetInFlight = p
+  resetInFlight.set(key, p)
   p.finally(() => {
-    if (resetInFlight === p) resetInFlight = null
+    if (resetInFlight.get(key) === p) resetInFlight.delete(key)
   }).catch(() => {
     /* the legs never reject, but never leave a dangling rejection */
   })
   logActivity(
-    `[${new Date().toISOString()}] RESET kicked (${reason}): ` +
+    `[${new Date().toISOString()}] RESET kicked (${reason}, ${key}): ` +
       `${egressRotationEnabled() ? "egress rotate + pair re-mint" : "pair re-mint only (egress rotation disabled)"}`,
   )
   return p
@@ -2552,7 +2627,10 @@ const EXCLUDED_DIRS = /^\/sdcard\/Yoyo(?:\/|$)/
  * when the mint runs - so the mint took the full timeout (measured: 60 s)
  * instead of the few seconds the session actually needed.
  */
-async function harvestPair(since = 0): Promise<{ session: string; project: string } | null> {
+async function harvestPair(
+  since = 0,
+  dir?: string,
+): Promise<{ session: string; project: string } | null> {
   try {
     const { Database } = await import("bun:sqlite")
     const db = new Database(`${process.env.HOME ?? "/root"}/.local/share/opencode/opencode.db`, { readonly: true })
@@ -2564,9 +2642,20 @@ async function harvestPair(since = 0): Promise<{ session: string; project: strin
         )
         .all(since) as Array<{ id: string; directory: string; project_id: string | null }>
       for (const r of rows) {
-        if (r && r.id.startsWith("ses_") && !EXCLUDED_DIRS.test(r.directory ?? "")) {
-          return { session: r.id, project: r.project_id ?? "" }
+        if (!r || !r.id.startsWith("ses_")) continue
+        if (EXCLUDED_DIRS.test(r.directory ?? "")) continue
+        if (dir) {
+          // A per-slot mint runs in its own scratch directory. Filtering by it
+          // keeps two concurrent slot mints from harvesting each other's
+          // session into the wrong slot's identity files.
+          const d = r.directory ?? ""
+          const own =
+            d === dir ||
+            d.startsWith(dir + "/") ||
+            d.startsWith(dir + "\\")
+          if (!own) continue
         }
+        return { session: r.id, project: r.project_id ?? "" }
       }
     } finally {
       db.close()
@@ -2577,33 +2666,68 @@ async function harvestPair(since = 0): Promise<{ session: string; project: strin
   return null
 }
 
-async function pinPair(pair: { session: string; project: string }): Promise<void> {
+async function pinPair(
+  pair: { session: string; project: string },
+  key: IdentityKey = "default",
+): Promise<void> {
   if (!/^ses_/.test(pair.session) || !/^[0-9a-f]{40}$/.test(pair.project)) {
     throw new Error(`invalid pair: ${pair.session} / ${pair.project}`)
   }
   mkdirSync(RESOURCES_DIR, { recursive: true })
-  writeFileSync(`${RESOURCES_DIR}/live-session.txt`, pair.session + "\n")
-  writeFileSync(`${RESOURCES_DIR}/live-project.txt`, pair.project + "\n")
+  const files = identityFiles(key)
+  writeFileSync(files.session, pair.session + "\n")
+  writeFileSync(files.project, pair.project + "\n")
 }
 
-let mintInFlight = false
-let lastMintFinishedAt = 0
+// Per-identity mint state: each slot mints independently, so a slot that is
+// waiting for its fresh pair never blocks (or rewrites) another slot's.
+const mintInFlight = new Map<IdentityKey, Promise<Record<string, unknown>>>()
+const lastMintFinishedAt = new Map<IdentityKey, number>()
+
+function proxyForIdentityKey(key: IdentityKey): string | null {
+  if (key === "default") return null
+  const leg = egressLegs().find((l) => l.owned && identityKeyForSlot(l.slot) === key)
+  return leg?.proxy ?? null
+}
+
+function mintOnce(
+  prompt?: string,
+  force = false,
+  key: IdentityKey = "default",
+): Promise<Record<string, unknown>> {
+  if (env("RELAY_AUTOMINT") === "0") {
+    return Promise.resolve({ ok: false, skipped: "disabled", identity: key })
+  }
+  if (mintInFlight.has(key)) {
+    return Promise.resolve({ ok: false, skipped: "in-flight", identity: key })
+  }
+  if (!force && Date.now() - (lastMintFinishedAt.get(key) ?? 0) < MINT_COOLDOWN) {
+    return Promise.resolve({ ok: false, skipped: "cooldown", identity: key })
+  }
+  const p = doMint(prompt, key).finally(() => {
+    lastMintFinishedAt.set(key, Date.now())
+    if (mintInFlight.get(key) === p) mintInFlight.delete(key)
+  })
+  mintInFlight.set(key, p)
+  return p
+}
 
 /**
- * Mint a fresh session/project pair. Real CLI run (30-90s) + sqlite read.
- * Cooldown 10 min. Returns a report object (also used by the /relay-mint
- * endpoint; Disable at the source with SAJILO_RELAY_AUTOMINT=0).
+ * Mint a fresh session/project pair for one identity key. Real CLI run
+ * (30-90s) + sqlite read. Each slot has its own cooldown and in-flight slot,
+ * and writes only its own resources/live-{session,project}-slot-N.txt files.
+ * Disable at the source with SAJILO_RELAY_AUTOMINT=0.
  */
-async function mintOnce(prompt?: string, force = false): Promise<Record<string, unknown>> {
-  if (env("RELAY_AUTOMINT") === "0") return { ok: false, skipped: "disabled" }
-  if (mintInFlight) return { ok: false, skipped: "in-flight" }
-  if (!force && Date.now() - lastMintFinishedAt < MINT_COOLDOWN)
-    return { ok: false, skipped: "cooldown" }
-  mintInFlight = true
+async function doMint(
+  prompt: string | undefined,
+  key: IdentityKey,
+): Promise<Record<string, unknown>> {
   try {
     // Mint scratch dir lives OUTSIDE /tmp/sajilo/mint-* so the harvester
     // (which filters the harness project) can see the session it creates.
-    const dir = `${MINT_DIR}/${Date.now().toString(36)}`
+    // The slot key in the path keeps concurrent slot mints distinguishable.
+    const safeKey = key.replace(/[^A-Za-z0-9_-]/g, "_")
+    const dir = `${MINT_DIR}/${Date.now().toString(36)}-${safeKey}-${Math.random().toString(36).slice(2, 6)}`
     mkdirSync(dir, { recursive: true })
     // The moment the child is about to start: only sessions CREATED after
     // this are the child's. That is how the harvest finds the child's session
@@ -2616,6 +2740,11 @@ async function mintOnce(prompt?: string, force = false): Promise<Record<string, 
       if (k === "OPENCODE_SESSION_ID" || v === undefined) continue
       env[k] = v as string
     }
+    // The standalone relay itself runs with BUN_BE_BUN=1 (the opencode binary
+    // doubles as bun for the plugin). The mint child must be the REAL CLI, not
+    // bun: inherited, that flag turns `opencode run ...` into `bun run ...`,
+    // which exits 1 with "Script not found" and never creates a session.
+    delete env.BUN_BE_BUN
     // The minted child must NOT run a relay of its own. It loads the same
     // plugin, finds the port already served, and adopts it as a stand-by -
     // which then takes the port over when the parent goes away, and takes the
@@ -2623,6 +2752,16 @@ async function mintOnce(prompt?: string, force = false): Promise<Record<string, 
     // session.
     env.SAJILO_RELAY_ENABLED = "0"
     env.OPENCODE_BUN_RELAY = "0"
+    // Create this slot's identity through that slot's own egress when it has
+    // one: the gateway binds session -> project at admission, so the fresh
+    // pair should be minted through the same bucket it belongs to.
+    const slotProxy = proxyForIdentityKey(key)
+    if (slotProxy) {
+      env.HTTP_PROXY = slotProxy
+      env.HTTPS_PROXY = slotProxy
+      env.http_proxy = slotProxy
+      env.https_proxy = slotProxy
+    }
     // The opencode CLI resolves the project directory from PWD, not from the
     // child's cwd. The server process exports PWD=<harness project> (here
     // /sdcard/Yoyo), so an inherited PWD makes the child create its session in
@@ -2674,14 +2813,13 @@ async function mintOnce(prompt?: string, force = false): Promise<Record<string, 
     // never landed in time and the caller got the 503 instead of an answer.
     //
     // So: watch the database for the child's session and stop the child the
-    // moment it appears.
-    const before = await harvestPair(mintStartedAt)
+    // moment it appears. The dir filter scopes this wait to THIS mint.
     let pair: { session: string; project: string } | null = null
     const deadline = Date.now() + 60_000
     while (Date.now() < deadline) {
       await Bun.sleep(1_000)
-      pair = await harvestPair(mintStartedAt)
-      if (pair && pair.session && pair.session !== before?.session) break
+      pair = await harvestPair(mintStartedAt, dir)
+      if (pair && pair.session) break
     }
     // The child has done its job. Stop it - and everything it started -
     // before it spends more quota (or keeps a session row around).
@@ -2691,24 +2829,21 @@ async function mintOnce(prompt?: string, force = false): Promise<Record<string, 
       Bun.sleep(10_000).then(() => -1),
     ])
     void drain
-    if (!pair) pair = await harvestPair(mintStartedAt)
+    if (!pair) pair = await harvestPair(mintStartedAt, dir)
     if (pair) {
-      await pinPair(pair)
+      await pinPair(pair, key)
       logActivity(
-        `[${new Date().toISOString()}] PAIR-MINT pinned ${pair.session} (rc=${rc}, dir=${dir})`,
+        `[${new Date().toISOString()}] PAIR-MINT pinned ${pair.session} for ${key} (rc=${rc}, dir=${dir})`,
       )
-      return { ok: true, rc, session: pair.session, project: pair.project, dir }
+      return { ok: true, rc, session: pair.session, project: pair.project, dir, identity: key }
     }
     logActivity(
-      `[${new Date().toISOString()}] PAIR-MINT found no eligible pair (rc=${rc}, dir=${dir}) child=${childTail.slice(-200).replace(/\n/g, " ")}`,
+      `[${new Date().toISOString()}] PAIR-MINT found no eligible pair for ${key} (rc=${rc}, dir=${dir}) child=${childTail.slice(-200).replace(/\n/g, " ")}`,
     )
-    return { ok: false, rc, error: "no eligible session", child: childTail.slice(-200) }
+    return { ok: false, rc, identity: key, error: "no eligible session", child: childTail.slice(-200) }
   } catch (e) {
-    logActivity(`[${new Date().toISOString()}] PAIR-MINT failed: ${String(e).slice(0, 200)}`)
-    return { ok: false, error: String(e).slice(0, 300) }
-  } finally {
-    mintInFlight = false
-    lastMintFinishedAt = Date.now()
+    logActivity(`[${new Date().toISOString()}] PAIR-MINT failed for ${key}: ${String(e).slice(0, 200)}`)
+    return { ok: false, identity: key, error: String(e).slice(0, 300) }
   }
 }
 
@@ -2875,6 +3010,25 @@ function startServer(): void {
             ok: true,
             hits: hits,
             session: sessionID(),
+            // Per-slot identities: each owned tunnel slot has its own
+            // session/project pair, minted/refilled independently of siblings.
+            identities: (() => {
+              const keys = new Set<IdentityKey>(["default"])
+              for (const l of egressLegs()) keys.add(identityKeyForLeg(l.name))
+              return [...keys].map((key) => {
+                const pair = identityPair(key)
+                const slot = key.startsWith("slot-") ? Number(key.slice(5)) : null
+                return {
+                  identity: key,
+                  slot,
+                  session: pair.session,
+                  project: pair.project,
+                  own: readPairFor(key) !== null,
+                  minting: identityMintInFlight.has(key),
+                  mintedAt: lastMintFinishedAt.get(key) ?? null,
+                }
+              })
+            })(),
             pid: process.pid,
             port: PORT,
             bind: BIND,
@@ -2891,6 +3045,7 @@ function startServer(): void {
               proxy: l.proxy,
               slot: l.slot,
               owned: l.owned,
+              identity: identityKeyForLeg(l.name),
               // A drained bucket is quarantined until the gateway's own clock
               // says it is back - and refilled in the background meanwhile.
               spent: isLegSpent(l.name),
@@ -2973,14 +3128,18 @@ function startServer(): void {
         }
         if (req.method === "GET" && url.pathname === "/relay-harvest") {
           // Pin the newest eligible session/project pair without minting.
+          // ?slot=N pins it as that slot's identity; absent = legacy global.
+          const slotRaw = url.searchParams.get("slot")
+          const slotNum = slotRaw !== null && slotRaw.trim() !== "" ? Number(slotRaw) : NaN
+          const key = identityKeyForSlot(Number.isFinite(slotNum) ? slotNum : null)
           const pair = await harvestPair()
           if (pair) {
             try {
-              await pinPair(pair)
-              return Response.json({ ok: true, ...pair })
+              await pinPair(pair, key)
+              return Response.json({ ok: true, identity: key, ...pair })
             } catch (e) {
               return Response.json(
-                { ok: false, error: String(e).slice(0, 200), pair },
+                { ok: false, error: String(e).slice(0, 200), pair, identity: key },
                 { status: 422 },
               )
             }
@@ -2993,19 +3152,30 @@ function startServer(): void {
         if (req.method === "POST" && url.pathname === "/relay-mint") {
           let prompt: string | undefined
           let force = false
+          let slot: number | null = null
           // ?force=1 is the shell-safe way to ask for a mint: a JSON body
           // with quotes in it is a quoting nightmare in cmd.exe.
           if (url.searchParams.get("force") === "1") force = true
+          // ?slot=N mints ONLY that slot's identity (created over that slot's
+          // egress) and leaves every other slot's pair untouched.
+          const slotQuery = url.searchParams.get("slot")
+          if (slotQuery !== null && slotQuery.trim() !== "" && Number.isFinite(Number(slotQuery))) {
+            slot = Number(slotQuery)
+          }
           try {
-            const b = (await req.json()) as { prompt?: string; force?: boolean }
+            const b = (await req.json()) as { prompt?: string; force?: boolean; slot?: number | string }
             if (typeof b?.prompt === "string") prompt = b.prompt
             // force=true skips the mint cooldown: the caller wants a fresh
             // identity NOW (a reset of the limit, or a manual `sajilo mint`).
             if (b?.force === true) force = true
+            if (b?.slot !== undefined && b?.slot !== null && `${b.slot}`.trim() !== "") {
+              const n = Number(b.slot)
+              if (Number.isFinite(n)) slot = n
+            }
           } catch {
             /* empty body is fine */
           }
-          return Response.json(await mintOnce(prompt, force))
+          return Response.json(await mintOnce(prompt, force, identityKeyForSlot(slot)))
         }
         // Two ways in, so any OpenAI-compatible client works out of the box:
         //   /openai/v1/...  the canonical path
@@ -3018,8 +3188,14 @@ function startServer(): void {
             // https://opencode.ai/inference/openai/v1/chat/completions with
             // the CLI-exact header fingerprint. No transform. No history.
             const raw = await req.text()
-            const sess = sessionID()
-            const proj = projectID()
+            const dbgSlotRaw = url.searchParams.get("slot")
+            const dbgSlot =
+              dbgSlotRaw !== null && dbgSlotRaw.trim() !== "" && Number.isFinite(Number(dbgSlotRaw))
+                ? Number(dbgSlotRaw)
+                : null
+            const dbgKey = identityKeyForSlot(dbgSlot)
+            const sess = sessionID(dbgKey)
+            const proj = projectID(dbgKey)
             const headers = new Headers()
             headers.set("authorization", "Bearer public")
             headers.set("content-type", "application/json")
@@ -3108,9 +3284,13 @@ function startServer(): void {
 
         // Fresh CLI-exact header set per attempt (session/project pins are
         // re-read so a background identity rotation takes effect mid-request).
-        const buildHeaders = () => {
-          const sess = sessionID()
-          const proj = projectID()
+        // The pair is per LEG/slot: trying the proxy sends proxy's identity,
+        // trying alt sends alt's own pair - one slot's mint never rewrites
+        // the headers another slot is using.
+        const buildHeaders = (egress?: Egress) => {
+          const key = identityKeyForLeg(egress)
+          const sess = sessionID(key)
+          const proj = projectID(key)
           const headers = new Headers()
           headers.set("authorization", "Bearer public")
           headers.set("content-type", "application/json")
@@ -3142,7 +3322,7 @@ function startServer(): void {
             target,
             {
               method: "POST",
-              headers,
+              headers: buildHeaders(probeLeg as Egress),
               body: transformed,
               // @ts-expect-error bun extension: keep the SSE pipe alive
               duplex: "half",
@@ -3331,7 +3511,7 @@ function startServer(): void {
               // A reset that is still landing would give this request a fresh
               // identity to retry against, so give it a bounded moment - but
               // not an open-ended wait.
-              if (resetInFlight && Date.now() - spinStarted < spinCeiling + 30_000) {
+              if (resetInFlight.size > 0 && Date.now() - spinStarted < spinCeiling + 30_000) {
                 logActivity(
                   `[${new Date().toISOString()}] SPIN ceiling reached while a reset is in flight - waiting for it`,
                 )
@@ -3363,7 +3543,7 @@ function startServer(): void {
                   target,
                   {
                     method: "POST",
-                    headers: buildHeaders(),
+                    headers: buildHeaders(egress),
                     body: attemptBody,
                     // @ts-expect-error bun extension: keep the SSE pipe alive
                     duplex: "half",
@@ -3676,12 +3856,16 @@ function startServer(): void {
                   // identity is re-minted between rotation cycles too (at
                   // most one every two minutes - a mint is a real opencode
                   // run, 30-90 s).
-                  if (Date.now() - lastKeepMintAt > 120_000 && !identityMintInFlight) {
-                    lastKeepMintAt = Date.now()
+                  const keepKey = identityKeyForLeg(lastEgress)
+                  if (
+                    Date.now() - (lastKeepMintAt.get(keepKey) ?? 0) > 120_000 &&
+                    !identityMintInFlight.has(keepKey)
+                  ) {
+                    lastKeepMintAt.set(keepKey, Date.now())
                     logActivity(
-                      `[${new Date().toISOString()}] KEEP-MINT a fresh identity while the rotation cycle restarts`,
+                      `[${new Date().toISOString()}] KEEP-MINT a fresh identity for ${keepKey} (only that slot) while the rotation cycle restarts`,
                     )
-                    void mintIdentity(`429-${wanted}`).catch(() => {})
+                    void mintIdentity(`429-${wanted}`, keepKey).catch(() => {})
                   }
                   logActivity(
                     `[${new Date().toISOString()}] SPIN 429 on ${wanted}: every bucket is drained again - starting another rotation cycle (${resets} reset(s) so far)`,
@@ -3751,8 +3935,9 @@ function startServer(): void {
               const target = rotationTarget(drainedEgress, rotatedLegs)
               if (target) {
                 rotatedLegs.add(target)
+                const identKey = identityKeyForLeg(target)
                 logActivity(
-                  `[${new Date().toISOString()}] SPIN 429 on ${wanted}: the window is empty - rotating the ${target} egress (seconds: a new account is a new exit IP is a new bucket) and minting a new identity in the background (a minute)` +
+                  `[${new Date().toISOString()}] SPIN 429 on ${wanted}: the window is empty - rotating the ${target} egress (seconds: a new account is a new exit IP is a new bucket) and minting a new identity for ${identKey} in the background (a minute)` +
                     `${refillIn > 0 ? ` (the gateway says THIS window refills in ${refillIn}s - that is this bucket; the other tunnels have their own windows)` : ""}`,
                 )
                 // Both legs are kicked, and NEITHER is waited for here. The
@@ -3766,20 +3951,29 @@ function startServer(): void {
                 egressPending.catch(() => {
                   /* performEgressRotation never rejects */
                 })
-                mintPending = mintPending ?? mintIdentity(`429-${wanted}`)
-                mintPending.then(
+                // Mint ONLY the identity of the slot being rotated. Other
+                // slots keep their own session/project pairs untouched.
+                const thisMint = mintIdentity(`429-${wanted}`, identKey)
+                mintPending = thisMint
+                thisMint.then(
                   (r) => {
-                    mintSettled = true
-                    mintChanged = r.ok
+                    if (!mintSettled) {
+                      mintSettled = true
+                      mintChanged = r.ok
+                    } else if (r.ok) {
+                      mintChanged = true
+                    }
                     if (!r.ok) {
                       logActivity(
-                        `[${new Date().toISOString()}] RESET did not change the identity - the window that came back is the same one`,
+                        `[${new Date().toISOString()}] RESET did not change the identity for ${identKey} - the window that came back is the same one`,
                       )
                     }
                   },
                   () => {
-                    mintSettled = true
-                    mintChanged = false
+                    if (!mintSettled) {
+                      mintSettled = true
+                      mintChanged = false
+                    }
                   },
                 )
                 continue
@@ -3793,8 +3987,9 @@ function startServer(): void {
                 `[${new Date().toISOString()}] SPIN 429 on ${wanted}: a fresh egress was not enough - waiting for the new identity`,
               )
               if (mintPending) {
+                const pendingMint = mintPending
                 const raced = await Promise.race([
-                  mintPending.then(() => ({ timedOut: false })),
+                  pendingMint.then(() => ({ timedOut: false })),
                   Bun.sleep(Math.max(0, remaining)).then(() => ({ timedOut: true })),
                 ])
                 if (raced.timedOut) {
@@ -3804,7 +3999,7 @@ function startServer(): void {
                   break outer
                 }
               } else {
-                await mintIdentity(`429-${wanted}`)
+                await mintIdentity(`429-${wanted}`, identityKeyForLeg(lastEgress))
               }
               continue
             }
@@ -3890,7 +4085,7 @@ function startServer(): void {
               // is pending, ask for a short retry instead; once both legs are
               // done and it still does not work, the window really is empty
               // and the gateway's own time is the right answer.
-              const resetPending = resetInFlight !== null
+              const resetPending = resetInFlight.size > 0
               // Keep-rotating: the caller is never told to sit out the
               // gateway's whole window (it said 7+ hours). The tunnels are
               // being re-registered in the background, so the retry comes back
@@ -4240,11 +4435,12 @@ function readModelPin(): string {
 // Cost: a usque re-registration (seconds, no usage) per tick. It stops dead
 // the moment a request is served.
 let keepRotatingTimer: ReturnType<typeof setInterval> | null = null
-// How many background rotations have run, and when the identity was last
-// minted. The mint is the SLOW half of a reset (a real opencode run, 30-90 s),
-// so it runs between rotations - not on every one.
+// How many background rotations have run, and when each slot's identity was
+// last minted. The mint is the SLOW half of a reset (a real opencode run,
+// 30-90 s), so it runs alongside a rotation, not on every tick.
 let keepRotatingTicks = 0
-let lastKeepMintAt = 0
+const keepRotatingByKey = new Map<IdentityKey, number>()
+const lastKeepMintAt = new Map<IdentityKey, number>()
 // Consecutive background rotations that did not produce a serve. Each one
 // widens the gap before the next: a window that survives a rotation cycle is
 // unlikely to yield to a faster cycle, and Nov 21 showed what "rotate every
@@ -4407,29 +4603,13 @@ function startKeepRotating(): void {
     // in flight while requests are spinning, and behind that guard the mint
     // would never run at all.
     keepRotatingTicks++
-    // A quota bucket is an exit IP AND a session/project identity, so every
-    // few rotations the identity is re-minted as well. Without this the
-    // rotation churned tunnels forever while the identity that the gateway
-    // actually meters stayed the same - the reset was half done.
+    // A quota bucket is an exit IP AND a session/project identity, so each
+    // slot's identity is re-minted alongside its own rotation every few
+    // rotations of that slot. Minting is per slot: no sibling's pair moves.
     const mintEvery = Math.max(
       2,
       Number(env("RELAY_MINT_EVERY_ROTATIONS") ?? 3) || 3,
     )
-    if (keepRotatingTicks % mintEvery === 0) {
-      if (identityMintInFlight) return // one mint at a time
-      lastKeepMintAt = Date.now()
-      logActivity(
-        `[${new Date().toISOString()}] KEEP-MINT a fresh identity: ${keepRotatingTicks} rotations since the last one - minting a new session/project pair (the quota is metered per identity too, not only per exit IP)`,
-      )
-      void mintIdentity("keep-rotating")
-        .then((r) => {
-          logActivity(
-            `[${new Date().toISOString()}] KEEP-MINT ${r.ok ? "landed: the identity changed" : "did not change the identity"}${r.note ? ` (${r.note.slice(0, 120)})` : ""}`,
-          )
-        })
-        .catch(() => {})
-      return
-    }
     // A rotation already in flight: let it land (they are serialized anyway).
     if (pendingRotations.size > 0) return
     const owned = egressLegs().filter((l) => l.owned && l.slot !== null)
@@ -4439,6 +4619,22 @@ function startKeepRotating(): void {
     const next = owned.reduce((a, b) =>
       (legRepairedAt.get(a.name) ?? 0) <= (legRepairedAt.get(b.name) ?? 0) ? a : b,
     )
+    const key = identityKeyForSlot(next.slot)
+    const slotTicks = (keepRotatingByKey.get(key) ?? 0) + 1
+    keepRotatingByKey.set(key, slotTicks)
+    if (slotTicks % mintEvery === 0 && !identityMintInFlight.has(key)) {
+      lastKeepMintAt.set(key, Date.now())
+      logActivity(
+        `[${new Date().toISOString()}] KEEP-MINT a fresh identity for ${key}: ${slotTicks} rotations of this slot - minting a new session/project pair (the quota is metered per identity too, not only per exit IP)`,
+      )
+      void mintIdentity("keep-rotating", key)
+        .then((r) => {
+          logActivity(
+            `[${new Date().toISOString()}] KEEP-MINT ${key} ${r.ok ? "landed: this slot's identity changed" : "did not change the identity"}${r.note ? ` (${r.note.slice(0, 120)})` : ""}`,
+          )
+        })
+        .catch(() => {})
+    }
     logActivity(
       `[${new Date().toISOString()}] KEEP-ROTATING the ${next.name} bucket: the window is still empty - re-registering it (a new account, a new exit IP, a new bucket)`,
     )

@@ -505,6 +505,7 @@ Each slot gets everything to itself:
 | proxy port | `SAJILO_TUNNEL_PORT` (40005) | `SAJILO_TUNNEL_PORT + N` |
 | pid file | `state/usque.pid` | `state/usque-N.pid` |
 | logs | `state/usque.log` | `state/usque-N.log` |
+| identity | `resources/live-{session,project}.txt` | `resources/live-{session,project}-slot-N.txt` |
 | exit IP | its own | its own |
 
 What the manager (`bin/tunnels.ps1`) refuses to let happen:
@@ -551,6 +552,16 @@ A 429 on one leg says *that* bucket is drained, so the relay climbs to the
 next - and when it does reset, it rotates the leg that answered 429, not a
 tunnel that was fine. Rotating a different tunnel would move a bucket nobody
 is riding and leave the drained one exactly where it was.
+
+The identity has the same per-slot isolation: each owned slot has its own
+session/project pair (`live-session-slot-N.txt` / `live-project-slot-N.txt`),
+and a drained slot gets its tunnel rotated **and** its pair re-minted through
+that slot's egress. The other slots keep their tunnels and identities
+untouched. Before a slot's first mint it inherits the legacy shared pair; the
+first refill writes only that slot's files. `sajilo mint --slot N` mints one
+slot on demand, `POST /relay-mint?slot=N` does the same over HTTP, and
+`GET /relay-health` lists every `identity` with its `session`, `own`,
+`minting` and `mintedAt` state.
 
 ### A drained bucket is not a dead request
 
@@ -1068,7 +1079,7 @@ file.
 | `SAJILO_RELAY_KEEP_ROTATING=0` | turn OFF the keep-rotating rule: instead of re-registering the tunnels until one serves, wait out the gateway's refill clock. On by default - a "shared" refill time and a multi-hour `Retry-After` both keep the rotation going |
 | `SAJILO_RELAY_KEEP_ROTATING_MS` | how often the background loop re-registers a tunnel while the free window is empty (default 20000; only one rotation runs at a time) |
 | `SAJILO_RELAY_KEEP_ROTATING_HOLD_SECONDS` | how long ONE request is held while keep-rotating (default 45). The rotation continues in the background, so a long hold only parks the caller - it is what produced the harness's `ECONNRESET` at the old 240 s ceiling |
-| `SAJILO_RELAY_MINT_EVERY_ROTATIONS` | how many background tunnel rotations run per identity re-mint while the window is empty (default 3; the mint is the slow half of a reset - a real opencode run) |
+| `SAJILO_RELAY_MINT_EVERY_ROTATIONS` | how many background rotations of a slot run per identity re-mint for that slot while the window is empty (default 3; each slot mints its own pair, never a global one) |
 | `SAJILO_RELAY_BUSY_RETRY_SECONDS` | the `Retry-After` sent with the retryable 503 while keep-rotating is on (default 5 - the caller comes straight back instead of sitting out the gateway's whole window) |
 | `SAJILO_RELAY_HUNT_MS` | how often the background hunter verifies ONE leg with a real 1-token completion, round robin (default 300000 = 5 min, so every leg is proven every ~20 min). `0` turns it off |
 | `SAJILO_RELAY_HUNT_MODEL` | the model a hunt probe asks for (default `deepseek-v4.1-flash-free`) |
@@ -1099,7 +1110,8 @@ Live-reloadable files (no restart needed):
 
 `sajilo mint` resets the limit on demand: it mints a fresh session/project
 pair (skipping the mint cooldown), which is a fresh quota bucket for every
-model.
+model. `sajilo mint --slot N` mints only that slot's pair (over that slot's
+egress), leaving every other slot's identity untouched.
 
 ## What the runtime is allowed to do
 

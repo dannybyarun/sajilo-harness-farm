@@ -95,6 +95,23 @@ try {
     )
   }
   if (refilling.length > 0) ok(`refilling now: ${refilling.join(", ")}`)
+  const identities = (health.identities ?? []) as Array<{
+    identity?: string
+    session?: string
+    own?: boolean
+    minting?: boolean
+  }>
+  if (identities.length > 0) {
+    ok(
+      `identities: ${identities
+        .map(
+          (i) =>
+            `${i.identity ?? "?"}=${(i.session ?? "?").slice(0, 12)}` +
+            `${i.own ? "" : " (legacy)"}${i.minting ? " (minting)" : ""}`,
+        )
+        .join(", ")}`,
+    )
+  }
   if (health?.reserve) {
     ok(
       `reserve: ${health.reserve}` +

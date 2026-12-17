@@ -367,11 +367,31 @@ case "${1:-tui}" in
     # usable again. Measured: deepseek had been 429ing for minutes, and after
     # one mint it served again.
     # ?force=1 skips the mint cooldown - asking for a mint means asking NOW.
-    curl -s -m 180 -X POST "http://127.0.0.1:$RELAY_PORT/relay-mint?force=1" \
-      -H "content-type: application/json" -d "{}"
+    # --slot N mints ONLY that slot's identity (over that slot's egress);
+    # every other slot keeps its own pair.
+    shift || true
+    SLOT=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --slot) SLOT="${2:-}"; shift 2 ;;
+        --slot=*) SLOT="${1#--slot=}"; shift ;;
+        *) shift ;;
+      esac
+    done
+    if [ -n "$SLOT" ]; then
+      curl -s -m 180 -X POST "http://127.0.0.1:$RELAY_PORT/relay-mint?force=1&slot=$SLOT" \
+        -H "content-type: application/json" -d "{}"
+    else
+      curl -s -m 180 -X POST "http://127.0.0.1:$RELAY_PORT/relay-mint?force=1" \
+        -H "content-type: application/json" -d "{}"
+    fi
     echo
-    echo "A fresh pair means a fresh bucket: every free model's pool for THIS"
-    echo "identity starts over, so a drained model becomes usable again."
+    if [ -n "$SLOT" ]; then
+      echo "Minted a fresh pair for slot $SLOT only - the other slots keep theirs."
+    else
+      echo "A fresh pair means a fresh bucket: every free model's pool for THIS"
+      echo "identity starts over, so a drained model becomes usable again."
+    fi
     ;;
   doctor)
     # Is the harness and the relay healthy?

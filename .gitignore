@@ -3,3 +3,6 @@
 # Captured from the live runtime by the relay (the harness fingerprint it
 # replays); it is generated per instance, never a source file.
 plugin/resources/harness-spec.json
+# Live session/project identities (legacy global pair and per-slot pairs).
+plugin/resources/live-session*.txt
+plugin/resources/live-project*.txt
