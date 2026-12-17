@@ -23,6 +23,7 @@ check:
 	@bash -n bin/sajilo-rebrand.sh
 	@bash -n bin/warp-rotate.sh
 	@bash -n bin/tunnel-watchdog.sh
+	@bash -n bin/tunnel-farm.sh
 	@echo "check: every shell launcher parses"
 
 status:

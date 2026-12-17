@@ -114,8 +114,12 @@ const BUILD = "json-mode-2026-11-30.1"
 // agents can still use it). Set it to 0.0.0.0 to serve other machines - but
 // then a token is REQUIRED, because the relay spends the account's quota.
 const BIND = env("RELAY_BIND") ?? "127.0.0.1"
-// Optional bearer token for clients. When set, every request must carry it.
+// Optional bearer token for clients. When set, requests must carry it unless
+// RELAY_OPEN=1, which lets anonymous callers in too (a wrong token still 401s).
 const TOKEN = env("RELAY_TOKEN") ?? ""
+// Anonymous access in addition to the token. When OPEN, the gate is skipped
+// entirely, so a stale or unresolved key in a client cannot cause a 401.
+const OPEN = env("RELAY_OPEN") === "1"
 // Every path the relay touches is rooted here, so a SECOND instance can run
 // side by side with the main one (own pins, own resources, own DB) without
 // the two fighting over the same files. the sajilo instance uses
@@ -779,6 +783,18 @@ export function unwrapJson(text: string): string {
   }
 }
 
+/**
+ * The gateway knows each free model by its canonical id, and that id ends in
+ * "-free". Clients (and people) drop the suffix, so a bare name is mapped back
+ * when a model of that name exists. Unknown names pass through untouched so the
+ * gateway can answer with its own error.
+ */
+function canonicalModel(id: string): string {
+  if (!id || id.endsWith("-free")) return id
+  const candidate = `${id}-free`
+  return Object.prototype.hasOwnProperty.call(currentModelList(), candidate) ? candidate : id
+}
+
 function transformBody(raw: string): string {
   let parsed: Record<string, unknown>
   try {
@@ -786,6 +802,7 @@ function transformBody(raw: string): string {
   } catch {
     return raw // not JSON; upstream will error; pass through untouched
   }
+  if (typeof parsed.model === "string") parsed.model = canonicalModel(parsed.model)
   const msgs = Array.isArray(parsed.messages) ? [...parsed.messages] : []
   // A structured-output caller (peakcut, an SDK with a schema, anything using
   // `response_format`) is not a coding-agent conversation. It gets the same
@@ -967,10 +984,12 @@ const KEEP_ROTATING = env("RELAY_KEEP_ROTATING") !== "0"
  */
 export function freeModelList(models: ModelList = currentModelList()): Array<Record<string, unknown>> {
   const ids = [DEFAULT_MODEL, ...Object.keys(models)].filter((m, i, a) => a.indexOf(m) === i)
-  return ids.map((id) => {
-    const limit = models[id]?.limit
+  return ids.map((canonical) => {
+    const limit = models[canonical]?.limit
     return {
-      id,
+      // Published without the "-free" suffix: that suffix is a billing detail,
+      // and requests using the bare id are mapped back in transformBody.
+      id: canonical.replace(/-free$/, ""),
       object: "model",
       created: 0,
       owned_by: "sajilo",
@@ -1133,7 +1152,10 @@ function instanceRoot(): string {
 function instanceUsqueRotator(): string | undefined {
   const root = instanceRoot()
   if (!root) return undefined
-  const p = `${root}/bin/usque-rotate.cmd`
+  const p =
+    process.platform === "win32"
+      ? `${root}/bin/usque-rotate.cmd`
+      : `${root}/bin/warp-rotate.sh`
   return existsSync(p) ? p : undefined
 }
 
@@ -1203,8 +1225,8 @@ async function performEgressRotation(reason: string, leg?: Egress): Promise<bool
     const attempts = isWindows
       ? [[ROTATOR, "--rotate-only", ...slotArgs]]
       : [
-          [ROTATOR, "--restart-only"],
-          [ROTATOR, "--rotate-only"],
+          [ROTATOR, "--restart-only", ...slotArgs],
+          [ROTATOR, "--rotate-only", ...slotArgs],
         ]
     for (const attempt of attempts) {
       const [bin, ...args] = attempt
@@ -2933,7 +2955,7 @@ function startServer(): void {
         // Cloudflare tunnel carries cf-* headers, and that payload lists leg
         // ports and the pid, so it is held to the same token as the rest.
         const viaTunnel = Boolean(req.headers.get("cf-connecting-ip") ?? req.headers.get("cf-ray"))
-        if (TOKEN && (url.pathname !== "/relay-health" || viaTunnel)) {
+        if (TOKEN && !OPEN && (url.pathname !== "/relay-health" || viaTunnel)) {
           const got = (req.headers.get("authorization") ?? "").replace(/^Bearer\s+/i, "")
           if (got !== TOKEN) {
             return Response.json({ error: "unauthorized" }, { status: 401 })
@@ -3038,7 +3060,11 @@ function startServer(): void {
           let wantJson = wantsJson(null)
           try {
             const b = JSON.parse(raw) as { stream?: boolean }
-            wantStream = b.stream !== false
+            // OpenAI-compatible default: JSON unless the caller asks for a
+            // stream. The SDK omits `stream` on non-streaming calls, so
+            // treating "absent" as streaming handed it an SSE body it could
+            // not parse.
+            wantStream = b.stream === true
             wantJson = wantsJson(b)
           } catch {
             /* treat as streaming intent */

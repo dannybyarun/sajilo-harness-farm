@@ -38,6 +38,12 @@ TUNNEL_DIR="$ROOT/tunnel"
 BIN_DIR="$ROOT/bin"
 RELAY_PORT=${SAJILO_RELAY_PORT:-43915}
 TUNNEL_PORT=${SAJILO_TUNNEL_PORT:-40005}
+SLOT_COUNT=${SAJILO_TUNNEL_SLOTS:-1}
+if [ -z "${SAJILO_TUNNEL_SLOTS:-}" ] && [ -s "$STATE/tunnel-slots" ]; then
+  SLOT_COUNT=$(cat "$STATE/tunnel-slots" 2>/dev/null || echo 1)
+fi
+case "$SLOT_COUNT" in ''|*[!0-9]*) SLOT_COUNT=1 ;; esac
+[ "$SLOT_COUNT" -lt 1 ] && SLOT_COUNT=1
 PLUGIN_DIR="$HOME_DIR/.config/opencode/plugin"
 # The opencode binary is sajilo's runtime. The installer pins the exact one it
 # found (or downloaded) so sajilo always starts the same binary, whatever
@@ -215,18 +221,40 @@ start_tunnel() {
 }
 
 use_tunnel() {
+  # Bring up all configured tunnel slots (one usque process + registration
+  # per slot) before the relay starts, so every bucket is ready.
+  if [ -x "$BIN_DIR/tunnel-farm.sh" ]; then
+    SAJILO_ROOT="$ROOT" SAJILO_STATE="$STATE" SAJILO_TUNNEL_PORT="$TUNNEL_PORT" \
+      SAJILO_TUNNEL_SLOTS="$SLOT_COUNT" \
+      bash "$BIN_DIR/tunnel-farm.sh" ensure >/dev/null 2>&1 || true
+  fi
   tunnel_up || start_tunnel || return 1
   export WARP_PROXY_PORT="$TUNNEL_PORT"
   export HTTPS_PROXY="http://127.0.0.1:$TUNNEL_PORT"
   export HTTP_PROXY="http://127.0.0.1:$TUNNEL_PORT"
   export SAJILO_RELAY_PROXY="http://127.0.0.1:$TUNNEL_PORT"
-  # The SECOND leg of the egress ladder: the Cloudflare WARP app, when it is
-  # up. This instance's own tunnel is the primary (its exit IP - and so its
-  # quota bucket - belongs to this instance alone); the WARP app's exit is
-  # shared with everything else on the machine, so it is the next bucket to
-  # climb to when the private one is drained.
-  if warp_proxy_up; then
-    export SAJILO_RELAY_PROXY_ALT="http://127.0.0.1:40000"
+  export SAJILO_RELAY_PROXY_SLOT=0
+  unset SAJILO_RELAY_PROXY_ALT SAJILO_RELAY_PROXY_ALT_SLOT \
+    SAJILO_RELAY_PROXY_ALTS SAJILO_RELAY_PROXY_ALT_SLOTS \
+    SAJILO_RELAY_PROXY_RESERVE SAJILO_RELAY_PROXY_RESERVE_SLOT
+  if [ "$SLOT_COUNT" -ge 3 ]; then
+    export SAJILO_RELAY_PROXY_ALT="http://127.0.0.1:$((TUNNEL_PORT + 1))"
+    export SAJILO_RELAY_PROXY_ALT_SLOT=1
+    if [ "$SLOT_COUNT" -ge 4 ]; then
+      _alts=""
+      _alt_slots=""
+      for _s in $(seq 2 $((SLOT_COUNT - 2))); do
+        _alts="${_alts:+$_alts,}http://127.0.0.1:$((TUNNEL_PORT + _s))"
+        _alt_slots="${_alt_slots:+$_alt_slots,}$_s"
+      done
+      export SAJILO_RELAY_PROXY_ALTS="$_alts"
+      export SAJILO_RELAY_PROXY_ALT_SLOTS="$_alt_slots"
+    fi
+  fi
+  if [ "$SLOT_COUNT" -ge 2 ]; then
+    _reserve_slot=$((SLOT_COUNT - 1))
+    export SAJILO_RELAY_PROXY_RESERVE="http://127.0.0.1:$((TUNNEL_PORT + _reserve_slot))"
+    export SAJILO_RELAY_PROXY_RESERVE_SLOT="$_reserve_slot"
   fi
   export NO_PROXY="127.0.0.1,localhost,::1"
   export no_proxy="127.0.0.1,localhost,::1"
@@ -247,7 +275,10 @@ use_native() {
     export SAJILO_RELAY_PROXY="http://127.0.0.1:40000"
   fi
   # The WARP app is the primary leg here, so there is no second proxy leg.
-  unset SAJILO_RELAY_PROXY_ALT
+  unset SAJILO_RELAY_PROXY_ALT SAJILO_RELAY_PROXY_ALT_SLOT \
+    SAJILO_RELAY_PROXY_ALTS SAJILO_RELAY_PROXY_ALT_SLOTS \
+    SAJILO_RELAY_PROXY_RESERVE SAJILO_RELAY_PROXY_RESERVE_SLOT \
+    SAJILO_RELAY_PROXY_SLOT
   export NO_PROXY="127.0.0.1,localhost,::1"
   export no_proxy="127.0.0.1,localhost,::1"
 }

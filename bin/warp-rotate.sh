@@ -24,9 +24,41 @@
 # Usage: warp-rotate.sh [--rotate-only]
 set -u
 
-CONF=/root/.config/usque/config.json
-STATE=${SAJILO_STATE:-${SAJILO_ROOT:-/root/ocm}/state}
-LOG="$STATE/usque.log"
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT=${SAJILO_ROOT:-$(dirname "$SCRIPT_DIR")}
+USQUE_BIN="$SCRIPT_DIR/usque"
+if [ ! -x "$USQUE_BIN" ]; then
+  USQUE_BIN=$(command -v usque 2>/dev/null || true)
+fi
+if [ -z "$USQUE_BIN" ] || [ ! -x "$USQUE_BIN" ]; then
+  USQUE_BIN="$ROOT/bin/usque"
+fi
+STATE=${SAJILO_STATE:-"$ROOT/state"}
+
+ACTION=rotate
+SLOT=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --restart-only) ACTION=restart ;;
+    --rotate-only) ACTION=rotate ;;
+    --slot) shift; SLOT=${1:-0} ;;
+    --slot=*) SLOT=${1#--slot=} ;;
+  esac
+  shift
+done
+case "$SLOT" in
+  ''|*[!0-9]*) printf 'warp-rotate: invalid slot: %s\n' "$SLOT" >&2; exit 2 ;;
+esac
+
+if [ "$SLOT" -eq 0 ]; then
+  CONF=${USQUE_CONF:-"$ROOT/tunnel/config.json"}
+  PIDFILE="$STATE/usque.pid"
+  LOG="$STATE/usque.log"
+else
+  CONF=${USQUE_CONF:-"$ROOT/tunnel/slot-$SLOT/config.json"}
+  PIDFILE="$STATE/usque-$SLOT.pid"
+  LOG="$STATE/usque-$SLOT.log"
+fi
 LOCK="$STATE/.rotate.lock"
 # The proxy port MUST match what the opencode server process has in
 
@@ -45,6 +77,10 @@ LOCK="$STATE/.rotate.lock"
 resolve_proxy_port() {
   local p=""
   # 1. our own environment
+  if [ -n "${SAJILO_TUNNEL_PORT:-}" ]; then
+    printf '%s' "$SAJILO_TUNNEL_PORT"
+    return 0
+  fi
   if [ -n "${WARP_PROXY_PORT:-}" ]; then
     printf '%s' "$WARP_PROXY_PORT"
     return 0
@@ -89,8 +125,8 @@ resolve_proxy_port() {
       return 0
     }
   fi
-  # 4. fallback
-  printf '%s' "40001"
+  # 4. fallback (the Sajilo instance tunnel port)
+  printf '%s' "40005"
 }
 
 # The tunnel must live on the port the RUNNING SERVER proxies through: the
@@ -103,6 +139,9 @@ PORT="$(resolve_proxy_port)"
 # live tunnel (its stop_usque matches by port).
 if [ -s "$STATE/port" ]; then
   PORT="$(cat "$STATE/port" 2>/dev/null)"
+fi
+if [ "$SLOT" -gt 0 ]; then
+  PORT=$((PORT + SLOT))
 fi
 
 say() { printf 'warp-rotate: %s\n' "$*" >&2; }
@@ -155,8 +194,8 @@ usque_pid_for_port() {
 # procps is absent from the minimal base image: use the pid file plus /proc.
 stop_usque() {
   local d pid
-  if [ -s "$STATE/usque.pid" ]; then
-    pid="$(cat "$STATE/usque.pid" 2>/dev/null)"
+  if [ -s "$PIDFILE" ]; then
+    pid="$(cat "$PIDFILE" 2>/dev/null)"
     if [ -n "$pid" ] && usque_serves_port "$pid" "$PORT"; then
       kill -9 "$pid" 2>/dev/null
     fi
@@ -173,7 +212,7 @@ stop_usque() {
 
 start_usque() {
   : >>"$LOG" 2>/dev/null || true
-  printf '\n--- rotator start usque %s ---\n' "$(date -u +%H:%M:%S)" >>"$LOG" 2>/dev/null || true
+  printf '\n--- rotator start usque slot %s %s ---\n' "$SLOT" "$(date -u +%H:%M:%S)" >>"$LOG" 2>/dev/null || true
   # setsid + nohup: the tunnel must OUTLIVE this script. Started as a plain
   # background child it was killed when the rotator exited (SIGHUP / process
   # group teardown), which is why a rotation could report "egress up on a
@@ -186,12 +225,12 @@ start_usque() {
   # previous tunnel still held.
   setsid nohup env -u HTTPS_PROXY -u HTTP_PROXY -u https_proxy -u http_proxy \
       -u ALL_PROXY -u all_proxy \
-      usque -c "$CONF" http-proxy -b 127.0.0.1 -p "$PORT" >>"$LOG" 2>&1 200<&- </dev/null &
-  echo "$!" >"$STATE/usque.pid"
+      "$USQUE_BIN" -c "$CONF" http-proxy -b 127.0.0.1 -p "$PORT" >>"$LOG" 2>&1 200<&- </dev/null &
+  echo "$!" >"$PIDFILE"
   local i
   for i in $(seq 1 90); do
     probe && break
-    kill -0 "$(cat "$STATE/usque.pid" 2>/dev/null)" 2>/dev/null || return 1
+    kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null || return 1
     sleep 1
   done
   # The job pid is not necessarily the usque pid (setsid may fork). Replace
@@ -204,13 +243,24 @@ start_usque() {
     sleep 1
   done
   if [ -n "$real_pid" ]; then
-    echo "$real_pid" >"$STATE/usque.pid"
+    echo "$real_pid" >"$PIDFILE"
   fi
   probe && return 0
   return 1
 }
 
 release_lock() { eval "exec ${LOCKFD}>&-" 2>/dev/null || true; }
+
+# --- preflight ---------------------------------------------------------------
+# Never stop the live tunnel if the replacement cannot be started.
+if [ ! -x "$USQUE_BIN" ]; then
+  say "usque binary not executable: $USQUE_BIN"
+  exit 1
+fi
+if [ "$ACTION" = "restart" ] && [ ! -f "$CONF" ]; then
+  say "missing usque config: $CONF"
+  exit 1
+fi
 
 # --- take the cross-instance lock -------------------------------------------
 mkdir -p "$STATE"
@@ -226,8 +276,8 @@ flock "$LOCKFD" || { say "could not acquire rotation lock"; exit 1; }
 # fresh account does not always come up (observed 2026-11-11 17:10Z: the MASQUE
 # session connected but no traffic flowed, and the old identity — which the
 # rotator had already thrown away — was the one that actually worked).
-if [ "${1:-}" = "--restart-only" ]; then
-  say "restarting the tunnel on the existing identity (port $PORT)"
+if [ "$ACTION" = "restart" ]; then
+  say "restarting the tunnel on the existing identity (slot $SLOT, port $PORT)"
   stop_usque
   # Release the lock before starting the long-lived usque (the child must not
   # inherit the lock fd) and let the EXIT trap clean up.
@@ -254,7 +304,7 @@ date +%s >"$MARK" 2>/dev/null || true
 cleanup_marker() { rm -f "$MARK" 2>/dev/null || true; }
 trap 'cleanup_marker; release_lock' EXIT
 
-say "rotating: stopping usque, re-registering a fresh WARP account (port $PORT)"
+say "rotating: stopping usque, re-registering a fresh WARP account (slot $SLOT, port $PORT)"
 stop_usque
 
 if [ -f "$CONF" ]; then
@@ -264,7 +314,7 @@ mkdir -p "$(dirname "$CONF")"
 
 # -a: the minimal image has no stdin for the TOS prompt; -c: without it usque
 # writes ./config.json instead of the path the proxy is started with.
-if ! direct usque register -a -c "$CONF" -n "ocm-phone-$(date +%s)" >>"$LOG" 2>&1; then
+if ! direct "$USQUE_BIN" register -a -c "$CONF" -n "sajilo-slot${SLOT}-$(date +%s)" >>"$LOG" 2>&1; then
   [ -f "$CONF.rotated" ] && mv "$CONF.rotated" "$CONF"
   say "re-register failed; restoring the previous registration"
   release_lock

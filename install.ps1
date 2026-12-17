@@ -136,14 +136,14 @@ if ($launcherSrc -and (Test-Path $launcherSrc)) {
   }
 }
 if ($Here) {
-  foreach ($f in @("warp-rotate.sh", "tunnel-watchdog.sh", "usque-rotate.ps1", "usque-rotate.cmd", "tunnels.ps1", "sajilo-rebrand.sh", "sajilo-rebrand.ps1", "sajilo-relay.ts", "sajilo-doctor.ts")) {
+  foreach ($f in @("warp-rotate.sh", "tunnel-watchdog.sh", "tunnel-farm.sh", "usque-rotate.ps1", "usque-rotate.cmd", "tunnels.ps1", "sajilo-rebrand.sh", "sajilo-rebrand.ps1", "sajilo-relay.ts", "sajilo-doctor.ts")) {
     $p = Join-Path $Here "bin\$f"
     if (Test-Path $p) { Copy-Item $p (Join-Path $BinDir $f) -Force }
   }
 }
 # A bundle install (a zip download, no clone) carries the same helpers.
 if ($BundleDir) {
-  foreach ($f in @("warp-rotate.sh", "tunnel-watchdog.sh", "usque-rotate.ps1", "usque-rotate.cmd", "tunnels.ps1", "sajilo-rebrand.sh", "sajilo-rebrand.ps1", "sajilo-relay.ts", "sajilo-doctor.ts")) {
+  foreach ($f in @("warp-rotate.sh", "tunnel-watchdog.sh", "tunnel-farm.sh", "usque-rotate.ps1", "usque-rotate.cmd", "tunnels.ps1", "sajilo-rebrand.sh", "sajilo-rebrand.ps1", "sajilo-relay.ts", "sajilo-doctor.ts")) {
     $p = Join-Path $BundleDir "bin\$f"
     if ((Test-Path $p) -and -not (Test-Path (Join-Path $BinDir $f))) { Copy-Item $p (Join-Path $BinDir $f) -Force }
   }

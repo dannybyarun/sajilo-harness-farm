@@ -289,7 +289,7 @@ else
 fi
 
 # ---------------------------------------------------------------- launcher
-LAUNCHER_FILES="warp-rotate.sh tunnel-watchdog.sh usque-rotate.ps1 usque-rotate.cmd sajilo-rebrand.sh sajilo-rebrand.ps1 sajilo-relay.ts sajilo-doctor.ts"
+LAUNCHER_FILES="warp-rotate.sh tunnel-watchdog.sh tunnel-farm.sh usque-rotate.ps1 usque-rotate.cmd sajilo-rebrand.sh sajilo-rebrand.ps1 sajilo-relay.ts sajilo-doctor.ts"
 
 install_launcher() {
   # install_launcher <source-root> - the launcher and its helpers.
