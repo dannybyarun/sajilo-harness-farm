@@ -371,27 +371,56 @@ case "${1:-tui}" in
     # every other slot keeps its own pair.
     shift || true
     SLOT=""
+    SLOT_SET=0
     while [ $# -gt 0 ]; do
       case "$1" in
-        --slot) SLOT="${2:-}"; shift 2 ;;
-        --slot=*) SLOT="${1#--slot=}"; shift ;;
+        --slot)
+          if [ $# -lt 2 ]; then
+            echo "sajilo mint: --slot requires a slot number" >&2
+            exit 2
+          fi
+          SLOT="$2"
+          SLOT_SET=1
+          shift 2
+          ;;
+        --slot=*) SLOT="${1#--slot=}"; SLOT_SET=1; shift ;;
         *) shift ;;
       esac
     done
-    if [ -n "$SLOT" ]; then
-      curl -s -m 180 -X POST "http://127.0.0.1:$RELAY_PORT/relay-mint?force=1&slot=$SLOT" \
-        -H "content-type: application/json" -d "{}"
+    if [ "$SLOT_SET" -eq 1 ]; then
+      case "$SLOT" in
+        ''|*[!0-9]*)
+          echo "sajilo mint: invalid slot '$SLOT' (expected 0..$((SLOT_COUNT - 1)))" >&2
+          exit 2
+          ;;
+      esac
+      # Force base 10 so a leading zero is never read as octal.
+      SLOT=$((10#$SLOT))
+      if [ "$SLOT" -ge "$SLOT_COUNT" ]; then
+        echo "sajilo mint: slot $SLOT is not configured (available: 0..$((SLOT_COUNT - 1)))" >&2
+        exit 2
+      fi
+      RESP=$(curl -s -m 180 -X POST "http://127.0.0.1:$RELAY_PORT/relay-mint?force=1&slot=$SLOT" \
+        -H "content-type: application/json" -d "{}")
     else
-      curl -s -m 180 -X POST "http://127.0.0.1:$RELAY_PORT/relay-mint?force=1" \
-        -H "content-type: application/json" -d "{}"
+      RESP=$(curl -s -m 180 -X POST "http://127.0.0.1:$RELAY_PORT/relay-mint?force=1" \
+        -H "content-type: application/json" -d "{}")
     fi
-    echo
-    if [ -n "$SLOT" ]; then
-      echo "Minted a fresh pair for slot $SLOT only - the other slots keep theirs."
-    else
-      echo "A fresh pair means a fresh bucket: every free model's pool for THIS"
-      echo "identity starts over, so a drained model becomes usable again."
-    fi
+    echo "$RESP"
+    case "$RESP" in
+      *'"ok":true'*)
+        if [ -n "$SLOT" ]; then
+          echo "Minted a fresh pair for slot $SLOT only - the other slots keep theirs."
+        else
+          echo "A fresh pair means a fresh bucket: every free model's pool for THIS"
+          echo "identity starts over, so a drained model becomes usable again."
+        fi
+        ;;
+      *)
+        echo "sajilo mint: no fresh pair was pinned - see the relay response above." >&2
+        exit 1
+        ;;
+    esac
     ;;
   doctor)
     # Is the harness and the relay healthy?

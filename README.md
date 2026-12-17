@@ -561,7 +561,14 @@ untouched. Before a slot's first mint it inherits the legacy shared pair; the
 first refill writes only that slot's files. `sajilo mint --slot N` mints one
 slot on demand, `POST /relay-mint?slot=N` does the same over HTTP, and
 `GET /relay-health` lists every `identity` with its `session`, `own`,
-`minting` and `mintedAt` state.
+`minting`, `mintedAt`, `lastMint` (including the last error), `lastRotatedAt`,
+`rotationInFlight`, `proxyReachable`, `exitIp`, `pinnedAt` and
+`identityAgeSeconds`. Invalid or unconfigured slots are rejected with HTTP
+400 and a clear error. A fresh pair is written atomically (temp files then
+rename) and verified with a tiny probe through that slot before it replaces
+the slot's live pair; a failed probe keeps the previous pair. Pairs also have
+a global cap on concurrent mint children while each slot keeps its own
+cooldown and in-flight state.
 
 ### A drained bucket is not a dead request
 
@@ -804,6 +811,21 @@ in front: the relay is OpenAI-shaped only. Point them at the OpenAI endpoint
 through a converter, or use an agent that speaks OpenAI.
 
 ## Checking it is healthy
+
+```bash
+make deploy        # sync this repo into the installed instance + restart + verify
+```
+
+`make deploy` runs `bin/deploy-relay.sh`. It copies the plugin, shipped
+resources (leaving live identity files and captured `harness-spec.json`
+alone), launcher and helpers into the installed root (default
+`/data/home/.sajilo`, or `SAJILO_ROOT`), restarts the standalone and session
+relay units plus the tunnel farm when present, and waits for
+`http://127.0.0.1:<port>/relay-health` to report `"ok":true`. Use
+`--root PATH`, `--no-restart` or `--no-verify` when needed. Mint scratch
+directories are removed after each mint and stale ones are pruned
+automatically; the activity log rotates at its size limit and keeps only a
+trimmed recent tail in `.1`.
 
 ```bash
 sajilo doctor
@@ -1080,6 +1102,11 @@ file.
 | `SAJILO_RELAY_KEEP_ROTATING_MS` | how often the background loop re-registers a tunnel while the free window is empty (default 20000; only one rotation runs at a time) |
 | `SAJILO_RELAY_KEEP_ROTATING_HOLD_SECONDS` | how long ONE request is held while keep-rotating (default 45). The rotation continues in the background, so a long hold only parks the caller - it is what produced the harness's `ECONNRESET` at the old 240 s ceiling |
 | `SAJILO_RELAY_MINT_EVERY_ROTATIONS` | how many background rotations of a slot run per identity re-mint for that slot while the window is empty (default 3; each slot mints its own pair, never a global one) |
+| `SAJILO_RELAY_MAX_CONCURRENT_MINTS` | cap on simultaneous mint child processes across all slots (default 2; extra slot mints queue while each slot keeps its own state) |
+| `SAJILO_RELAY_MINT_VERIFY=0` | disable the post-mint verification probe and pin a freshly minted pair without testing it (default on; a failed probe keeps the old slot pair) |
+| `SAJILO_RELAY_MINT_VERIFY_TIMEOUT_MS` | timeout for the post-mint probe through the slot (default 30000) |
+| `SAJILO_RELAY_MINT_PROXY_WAIT_MS` | how long a mint waits for its slot proxy to recover (e.g. during rotation) before minting without it (default 5000; a failed attempt retries once without the slot proxy) |
+| `SAJILO_RELAY_MINT_KEEP_MS` | age after which an abandoned mint scratch dir is pruned (default 21600000 = 6 h; completed/failed mints clean up their own dir immediately) |
 | `SAJILO_RELAY_BUSY_RETRY_SECONDS` | the `Retry-After` sent with the retryable 503 while keep-rotating is on (default 5 - the caller comes straight back instead of sitting out the gateway's whole window) |
 | `SAJILO_RELAY_HUNT_MS` | how often the background hunter verifies ONE leg with a real 1-token completion, round robin (default 300000 = 5 min, so every leg is proven every ~20 min). `0` turns it off |
 | `SAJILO_RELAY_HUNT_MODEL` | the model a hunt probe asks for (default `deepseek-v4.1-flash-free`) |
@@ -1092,6 +1119,7 @@ file.
 | `SAJILO_RELAY_CATALOGUE_REFRESH_MS` | how often the catalogue is refreshed in the background (default 6 h) |
 | `SAJILO_RELAY_MODELS_CACHE` | where the learned catalogue is cached (default `<root>/state/models-cache.json`) |
 | `SAJILO_RELAY_LOG_MAX_BYTES` | rotate the activity log at this size (default 10485760 = 10 MB; one `.1` generation is kept) |
+| `SAJILO_RELAY_LOG_KEEP_BYTES` | how many recent bytes of the rotated log are kept in `.1` (default 2097152 = 2 MB; main log is then truncated to start the new generation) |
 | `SAJILO_RELAY_JSON` | `1` = every request answers as JSON mode, one JSON value and no tool calls (normally switched on per request by `response_format`, which needs no configuration) |
 | `OPENCODE_BIN` | legacy alias for `SAJILO_BIN` |
 

@@ -1,6 +1,7 @@
 # Makefile - the Linux shortcuts for the Sajilo harness.
 #
 #   make install     install the instance (no arguments, no sudo)
+#   make deploy      sync this repo into the installed instance and restart the relay
 #   make check       syntax-check the shell launchers (what CI runs)
 #   make status      report what is installed
 #   make uninstall   remove the instance and the launcher from PATH
@@ -12,10 +13,13 @@
 
 SHELL := /bin/bash
 
-.PHONY: install check status uninstall test
+.PHONY: install deploy check status uninstall test
 
 install:
 	@bash install.sh
+
+deploy:
+	@bash bin/deploy-relay.sh
 
 check:
 	@bash -n sajilo
@@ -24,6 +28,7 @@ check:
 	@bash -n bin/warp-rotate.sh
 	@bash -n bin/tunnel-watchdog.sh
 	@bash -n bin/tunnel-farm.sh
+	@bash -n bin/deploy-relay.sh
 	@echo "check: every shell launcher parses"
 
 status:

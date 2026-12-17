@@ -53,12 +53,15 @@ import {
   appendFileSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs"
 import { connect } from "node:net"
+import { randomUUID } from "node:crypto"
 
 /**
  * Environment lookup. SAJILO_* is canonical; the OPENCODE_* names stay as
@@ -73,17 +76,33 @@ const ACTIVITY_LOG =
   env("RELAY_ACTIVITY_LOG") ?? "/tmp/sajilo/relay-activity.log"
 // The log is diagnostics, not a ledger: cap it so a long-lived instance does
 // not grow a 60 MB file (which is what it did before this was added). One
-// generation is kept next to it as .1.
-const ACTIVITY_LOG_MAX_BYTES = Number(env("RELAY_LOG_MAX_BYTES") ?? 10 * 1024 * 1024)
+// generation is kept next to it as .1, trimmed to its recent tail so the log
+// stays bounded (main + .1) instead of carrying two full copies.
+const ACTIVITY_LOG_MAX_BYTES = Math.max(
+  256 * 1024,
+  Number(env("RELAY_LOG_MAX_BYTES") ?? 10 * 1024 * 1024) || 10 * 1024 * 1024,
+)
+const ACTIVITY_LOG_KEEP_BYTES = Math.min(
+  ACTIVITY_LOG_MAX_BYTES,
+  Math.max(64 * 1024, Number(env("RELAY_LOG_KEEP_BYTES") ?? 2 * 1024 * 1024) || 2 * 1024 * 1024),
+)
+function rotateActivityLog(): void {
+  try {
+    if (!existsSync(ACTIVITY_LOG)) return
+    if (statSync(ACTIVITY_LOG).size <= ACTIVITY_LOG_MAX_BYTES) return
+    const all = readFileSync(ACTIVITY_LOG, "utf8")
+    let tail = all.slice(-ACTIVITY_LOG_KEEP_BYTES)
+    const nl = tail.indexOf("\n")
+    if (nl >= 0 && nl < tail.length - 1) tail = tail.slice(nl + 1)
+    writeFileSync(`${ACTIVITY_LOG}.1`, tail)
+    writeFileSync(ACTIVITY_LOG, "")
+  } catch {
+    /* rotation is best-effort; never lose a line because of it */
+  }
+}
 function logActivity(line: string): void {
   try {
-    try {
-      if (existsSync(ACTIVITY_LOG) && statSync(ACTIVITY_LOG).size > ACTIVITY_LOG_MAX_BYTES) {
-        renameSync(ACTIVITY_LOG, `${ACTIVITY_LOG}.1`)
-      }
-    } catch {
-      /* rotation is best-effort; never lose the line because of it */
-    }
+    rotateActivityLog()
     appendFileSync(ACTIVITY_LOG, line + "\n")
   } catch {
     try {
@@ -134,6 +153,42 @@ const ROTATE_MARKER =
 // Scratch dir where the mint spawns its opencode run. Per-instance so two
 // relays never share a scratch dir.
 const MINT_DIR = env("RELAY_MINT_DIR") ?? "/root/sajilo-mint"
+// A finished mint removes its own scratch dir; this catches anything left by
+// a crash or an older build, so the directory never accumulates thousands of
+// empty folders.
+const MINT_DIR_KEEP_MS = Math.max(
+  60_000,
+  Number(env("RELAY_MINT_KEEP_MS") ?? 6 * 60 * 60_000) || 6 * 60 * 60_000,
+)
+let lastMintPruneAt = 0
+function pruneMintDirs(): number {
+  const now = Date.now()
+  if (now - lastMintPruneAt < 60 * 60_000) return 0
+  lastMintPruneAt = now
+  let removed = 0
+  try {
+    for (const name of readdirSync(MINT_DIR)) {
+      const full = `${MINT_DIR}/${name}`
+      try {
+        const st = statSync(full)
+        if (!st.isDirectory()) continue
+        if (now - st.mtimeMs < MINT_DIR_KEEP_MS) continue
+        rmSync(full, { recursive: true, force: true })
+        removed++
+      } catch {
+        /* one stubborn entry must not stop the sweep */
+      }
+    }
+  } catch {
+    /* no mint dir yet */
+  }
+  if (removed > 0) {
+    logActivity(
+      `[${new Date().toISOString()}] MINT-PRUNE removed ${removed} old scratch dir(s) from ${MINT_DIR}`,
+    )
+  }
+  return removed
+}
 // Where the full request/response dumps land (diagnostics, not the activity
 // log - that one truncates).
 const DUMP_DIR = env("RELAY_DUMP_DIR") ?? "/tmp/sajilo"
@@ -2675,19 +2730,182 @@ async function pinPair(
   }
   mkdirSync(RESOURCES_DIR, { recursive: true })
   const files = identityFiles(key)
-  writeFileSync(files.session, pair.session + "\n")
-  writeFileSync(files.project, pair.project + "\n")
+  // Write both temp files first, then rename them over the live pair. A probe
+  // or reload that reads mid-write sees either the old pair or the complete
+  // new one, never a half-written session/project mismatch.
+  const suffix = `.${process.pid}.${randomUUID()}.tmp`
+  const tmpSession = files.session + suffix
+  const tmpProject = files.project + suffix
+  try {
+    writeFileSync(tmpSession, pair.session + "\n")
+    writeFileSync(tmpProject, pair.project + "\n")
+    renameSync(tmpSession, files.session)
+    renameSync(tmpProject, files.project)
+  } finally {
+    for (const tmp of [tmpSession, tmpProject]) {
+      try {
+        if (existsSync(tmp)) rmSync(tmp, { force: true })
+      } catch {
+        /* best-effort cleanup of an aborted temp */
+      }
+    }
+  }
 }
 
 // Per-identity mint state: each slot mints independently, so a slot that is
 // waiting for its fresh pair never blocks (or rewrites) another slot's.
 const mintInFlight = new Map<IdentityKey, Promise<Record<string, unknown>>>()
 const lastMintFinishedAt = new Map<IdentityKey, number>()
+type MintOutcome = { at: number; ok: boolean; error?: string }
+const lastMintOutcome = new Map<IdentityKey, MintOutcome>()
+
+// Global cap on simultaneous opencode mint children. Each slot can still
+// queue its own mint independently; the cap only keeps a 3-slot storm from
+// spawning three heavy CLI processes and their servers at the same instant.
+const MINT_MAX_CONCURRENT = Math.max(
+  1,
+  Number(env("RELAY_MAX_CONCURRENT_MINTS") ?? 2) || 2,
+)
+let mintsRunning = 0
+const mintQueue: Array<() => void> = []
+async function acquireMintSlot(): Promise<void> {
+  if (mintsRunning < MINT_MAX_CONCURRENT) {
+    mintsRunning++
+    return
+  }
+  await new Promise<void>((resolve) => mintQueue.push(resolve))
+}
+function releaseMintSlot(): void {
+  const next = mintQueue.shift()
+  if (next) {
+    // Hand the permit directly to the queued waiter; mintsRunning stays the
+    // same so a fresh caller cannot steal the slot in between.
+    next()
+  } else {
+    mintsRunning = Math.max(0, mintsRunning - 1)
+  }
+}
+
+// Candidate pairs awaiting the post-mint verification probe. The token is
+// passed on the loopback probe request; the handler uses the candidate pair
+// instead of the pinned files, so a bad mint never overwrites a good pair.
+const verifyPairs = new Map<string, { session: string; project: string }>()
+
+function legForIdentityKey(key: IdentityKey): EgressLeg | null {
+  if (key === "default") return null
+  return (
+    egressLegs().find((l) => l.owned && identityKeyForSlot(l.slot) === key) ?? null
+  )
+}
 
 function proxyForIdentityKey(key: IdentityKey): string | null {
-  if (key === "default") return null
-  const leg = egressLegs().find((l) => l.owned && identityKeyForSlot(l.slot) === key)
-  return leg?.proxy ?? null
+  return legForIdentityKey(key)?.proxy ?? null
+}
+
+type MintVerifyResult = { ok: boolean; status?: number; error?: string; disabled?: boolean }
+
+/**
+ * Verify a candidate identity pair through its own slot before overwriting the
+ * slot's live files. The probe is a tiny chat request sent back through this
+ * relay's pinned-probe path with the candidate pair substituted for the pinned
+ * one, so it uses the exact header and body transform the gateway meters -
+ * not a hand-built request, which the gateway drops at the socket.
+ *
+ * Default on; set SAJILO_RELAY_MINT_VERIFY=0 to pin without probing. A failed
+ * probe leaves the slot's previous pair untouched.
+ */
+async function verifyMintedPair(
+  pair: { session: string; project: string },
+  key: IdentityKey,
+): Promise<MintVerifyResult> {
+  if (env("RELAY_MINT_VERIFY") === "0") return { ok: true, disabled: true }
+  const leg = legForIdentityKey(key)
+  // Only owned slots have their own egress to probe through. The shared
+  // default pair has no slot to pin the probe to, so it keeps the old path.
+  if (!leg || !leg.proxy) return { ok: true, disabled: true }
+  const timeoutMs = Math.max(
+    2_000,
+    Number(env("RELAY_MINT_VERIFY_TIMEOUT_MS") ?? 30_000) || 30_000,
+  )
+  const token = randomUUID()
+  verifyPairs.set(token, pair)
+  let host = BIND
+  if (!host || host === "0.0.0.0" || host === "::") host = "127.0.0.1"
+  const baseHost = host.includes(":") && !host.startsWith("[") ? `[${host}]` : host
+  try {
+    const resp = await fetch(`http://${baseHost}:${PORT}/v1/chat/completions`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-sajilo-probe-leg": leg.name,
+        "x-sajilo-verify-pair": token,
+        ...(TOKEN ? { authorization: `Bearer ${TOKEN}` } : {}),
+      },
+      body: JSON.stringify({
+        model: DEFAULT_MODEL,
+        messages: [{ role: "user", content: "ping" }],
+        max_tokens: 1,
+        stream: false,
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    const status = resp.status
+    try {
+      await resp.body?.cancel()
+    } catch {
+      /* ignore */
+    }
+    if (status >= 200 && status < 300) return { ok: true, status }
+    return { ok: false, status, error: `verification probe returned HTTP ${status}` }
+  } catch (e) {
+    return { ok: false, error: `verification probe failed: ${String(e).slice(0, 160)}` }
+  } finally {
+    verifyPairs.delete(token)
+  }
+}
+
+async function proxyUrlReachable(
+  proxy: string | null,
+  timeoutMs = 600,
+): Promise<boolean | null> {
+  if (!proxy) return null
+  try {
+    const u = new URL(proxy)
+    const port = Number(u.port || (u.protocol === "https:" ? 443 : 80))
+    return await tcpAlive(u.hostname, port, timeoutMs)
+  } catch {
+    return false
+  }
+}
+
+function configuredOwnedSlots(): number[] {
+  const slots = new Set<number>()
+  for (const l of egressLegs()) {
+    if (l.owned && l.slot !== null) slots.add(l.slot)
+  }
+  return [...slots].sort((a, b) => a - b)
+}
+
+function parseSlotInput(
+  raw: unknown,
+): { ok: true; slot: number | null } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) return { ok: true, slot: null }
+  const s = String(raw).trim()
+  if (s === "") return { ok: true, slot: null }
+  if (!/^\d+$/.test(s)) {
+    return { ok: false, error: `invalid slot "${s}" (expected a non-negative integer)` }
+  }
+  const n = Number(s)
+  const available = configuredOwnedSlots()
+  if (!available.includes(n)) {
+    return {
+      ok: false,
+      error: `slot ${n} is not configured${
+        available.length ? ` (available: ${available.join(", ")})` : " (no owned slots)"
+      }`,
+    }
+  }
+  return { ok: true, slot: n }
 }
 
 function mintOnce(
@@ -2704,10 +2922,32 @@ function mintOnce(
   if (!force && Date.now() - (lastMintFinishedAt.get(key) ?? 0) < MINT_COOLDOWN) {
     return Promise.resolve({ ok: false, skipped: "cooldown", identity: key })
   }
-  const p = doMint(prompt, key).finally(() => {
-    lastMintFinishedAt.set(key, Date.now())
-    if (mintInFlight.get(key) === p) mintInFlight.delete(key)
-  })
+  // Queue for a global mint permit, not for the per-slot state: the slot's
+  // mintInFlight entry is set immediately, so a queued slot is still echoed
+  // as minting and never duplicated, while up to MINT_MAX_CONCURRENT CLI
+  // children actually run at once.
+  const p = (async () => {
+    await acquireMintSlot()
+    try {
+      return await doMint(prompt, key)
+    } finally {
+      releaseMintSlot()
+    }
+  })()
+    .then((res) => {
+      if (res.skipped === undefined) {
+        lastMintOutcome.set(key, {
+          at: Date.now(),
+          ok: res.ok === true,
+          error: res.ok === true ? undefined : String(res.error ?? res.note ?? "failed").slice(0, 240),
+        })
+      }
+      return res
+    })
+    .finally(() => {
+      lastMintFinishedAt.set(key, Date.now())
+      if (mintInFlight.get(key) === p) mintInFlight.delete(key)
+    })
   mintInFlight.set(key, p)
   return p
 }
@@ -2722,118 +2962,220 @@ async function doMint(
   prompt: string | undefined,
   key: IdentityKey,
 ): Promise<Record<string, unknown>> {
+  let dir = ""
   try {
+    pruneMintDirs()
     // Mint scratch dir lives OUTSIDE /tmp/sajilo/mint-* so the harvester
     // (which filters the harness project) can see the session it creates.
     // The slot key in the path keeps concurrent slot mints distinguishable.
     const safeKey = key.replace(/[^A-Za-z0-9_-]/g, "_")
-    const dir = `${MINT_DIR}/${Date.now().toString(36)}-${safeKey}-${Math.random().toString(36).slice(2, 6)}`
+    dir = `${MINT_DIR}/${Date.now().toString(36)}-${safeKey}-${Math.random().toString(36).slice(2, 6)}`
     mkdirSync(dir, { recursive: true })
-    // The moment the child is about to start: only sessions CREATED after
-    // this are the child's. That is how the harvest finds the child's session
-    // while the child is still running, instead of waiting for the run to
-    // finish (which cannot happen while the gateway is throttling us).
-    const mintStartedAt = Date.now() - 2_000
-    // Strip the harness's own session id: the child must mint its OWN session.
-    const env: Record<string, string> = {}
-    for (const [k, v] of Object.entries(process.env)) {
-      if (k === "OPENCODE_SESSION_ID" || v === undefined) continue
-      env[k] = v as string
-    }
-    // The standalone relay itself runs with BUN_BE_BUN=1 (the opencode binary
-    // doubles as bun for the plugin). The mint child must be the REAL CLI, not
-    // bun: inherited, that flag turns `opencode run ...` into `bun run ...`,
-    // which exits 1 with "Script not found" and never creates a session.
-    delete env.BUN_BE_BUN
-    // The minted child must NOT run a relay of its own. It loads the same
-    // plugin, finds the port already served, and adopts it as a stand-by -
-    // which then takes the port over when the parent goes away, and takes the
-    // relay down with it in the meantime. The child only needs to create one
-    // session.
-    env.SAJILO_RELAY_ENABLED = "0"
-    env.OPENCODE_BUN_RELAY = "0"
-    // Create this slot's identity through that slot's own egress when it has
-    // one: the gateway binds session -> project at admission, so the fresh
-    // pair should be minted through the same bucket it belongs to.
-    const slotProxy = proxyForIdentityKey(key)
+    const originalSlotProxy = proxyForIdentityKey(key)
+    let slotProxy = originalSlotProxy
+    let proxyFellBack = false
     if (slotProxy) {
-      env.HTTP_PROXY = slotProxy
-      env.HTTPS_PROXY = slotProxy
-      env.http_proxy = slotProxy
-      env.https_proxy = slotProxy
-    }
-    // The opencode CLI resolves the project directory from PWD, not from the
-    // child's cwd. The server process exports PWD=<harness project> (here
-    // /sdcard/Yoyo), so an inherited PWD makes the child create its session in
-    // the harness project - where the harvester refuses to look. Point PWD at
-    // the scratch dir so the minted session lands in its own project.
-    env.PWD = dir
-    env.OLDPWD = dir
-    // --standalone is mandatory: without it `opencode run` attaches to the
-    // app's background service, so the new session is created in the SERVICE's
-    // project dir (/sdcard/Yoyo) instead of the scratch dir - and the
-    // harvester filters that dir out, so the mint could never find its own
-    // session. With --standalone the child runs its own server rooted at the
-    // scratch dir, so the session id + project id are a fresh, eligible pair.
-    //
-    // The runtime is resolved, not hardcoded: the old build pointed at the
-    // Android lab's /root/.opencode/bin/opencode, which exists nowhere else.
-    const bin = runtimeBin()
-    const mintArgs = ["run", "--standalone", prompt ?? MINT_PROMPT]
-    const cmd =
-      process.platform === "win32" && bin.toLowerCase().endsWith(".cmd")
-        ? ["cmd.exe", "/c", bin, ...mintArgs]
-        : [bin, ...mintArgs]
-    const proc = Bun.spawn(cmd, {
-      cwd: dir,
-      stdout: "pipe",
-      stderr: "pipe",
-      stdin: "ignore",
-      env,
-    })
-    let childTail = ""
-    const childOut = proc.stdout.getReader()
-    const drain = (async () => {
-      try {
-        for (;;) {
-          const { done, value } = await childOut.read()
-          if (done) break
-          if (value) childTail = (childTail + new TextDecoder().decode(value)).slice(-800)
+      // A rotation may be restarting this slot's tunnel right now. Give it a
+      // brief window to come back before using a different egress; a dead
+      // proxy would only make the child hang until its timer expires.
+      const waitMs = Math.max(
+        0,
+        Number(env("RELAY_MINT_PROXY_WAIT_MS") ?? 5_000) || 0,
+      )
+      const deadline = Date.now() + waitMs
+      let alive = await proxyUrlReachable(slotProxy, 400)
+      while (!alive && Date.now() < deadline) {
+        const legName = legForIdentityKey(key)?.name
+        const rotating = legName ? pendingRotations.get(legName) : undefined
+        if (rotating) {
+          await Promise.race([
+            rotating.catch(() => false),
+            Bun.sleep(Math.min(500, Math.max(50, deadline - Date.now()))),
+          ])
+        } else {
+          await Bun.sleep(500)
         }
-      } catch {
-        /* diagnostics only */
+        alive = await proxyUrlReachable(slotProxy, 400)
       }
-    })()
-    // The child only has to CREATE a session - its prompt does not have to
-    // finish, and quite often it cannot: it talks to the same gateway we are
-    // being throttled by, so it sits there waiting for a window that will not
-    // open for hours. Waiting for it made every reset take the full 150 s
-    // timeout (the transcripts show rc=-1, the killed child), which is longer
-    // than the request that asked for the reset can wait - so the reset
-    // never landed in time and the caller got the 503 instead of an answer.
-    //
-    // So: watch the database for the child's session and stop the child the
-    // moment it appears. The dir filter scopes this wait to THIS mint.
-    let pair: { session: string; project: string } | null = null
-    const deadline = Date.now() + 60_000
-    while (Date.now() < deadline) {
-      await Bun.sleep(1_000)
-      pair = await harvestPair(mintStartedAt, dir)
-      if (pair && pair.session) break
+      if (!alive) {
+        proxyFellBack = true
+        logActivity(
+          `[${new Date().toISOString()}] MINT-PROXY ${slotProxy} for ${key} did not answer after ${waitMs}ms - minting without the slot proxy`,
+        )
+        slotProxy = null
+      }
     }
-    // The child has done its job. Stop it - and everything it started -
-    // before it spends more quota (or keeps a session row around).
-    killProcessTree(proc)
-    const rc = await Promise.race([
-      proc.exited,
-      Bun.sleep(10_000).then(() => -1),
-    ])
-    void drain
-    if (!pair) pair = await harvestPair(mintStartedAt, dir)
+    const sameProxy = (a: string | undefined, b: string | undefined) =>
+      !!a &&
+      !!b &&
+      a.replace(/\/+$/, "").toLowerCase() === b.replace(/\/+$/, "").toLowerCase()
+    const runAttempt = async (
+      attemptDir: string,
+      proxy: string | null,
+      clearDeadProxy?: string | null,
+    ): Promise<{
+      pair: { session: string; project: string } | null
+      rc: number
+      childTail: string
+    }> => {
+      mkdirSync(attemptDir, { recursive: true })
+      // The moment the child is about to start: only sessions CREATED after
+      // this are the child's. That is how the harvest finds the child's
+      // session while the child is still running, instead of waiting for the
+      // run to finish (which cannot happen while the gateway is throttling
+      // us).
+      const mintStartedAt = Date.now() - 2_000
+      // Strip the harness's own session id: the child must mint its OWN session.
+      const childEnv: Record<string, string> = {}
+      for (const [k, v] of Object.entries(process.env)) {
+        if (k === "OPENCODE_SESSION_ID" || v === undefined) continue
+        childEnv[k] = v as string
+      }
+      // The standalone relay itself runs with BUN_BE_BUN=1 (the opencode
+      // binary doubles as bun for the plugin). The mint child must be the
+      // REAL CLI, not bun: inherited, that flag turns `opencode run ...` into
+      // `bun run ...`, which exits 1 with "Script not found" and never
+      // creates a session.
+      delete childEnv.BUN_BE_BUN
+      // The minted child must NOT run a relay of its own. It loads the same
+      // plugin, finds the port already served, and adopts it as a stand-by -
+      // which then takes the port over when the parent goes away, and takes
+      // the relay down with it in the meantime. The child only needs to
+      // create one session.
+      childEnv.SAJILO_RELAY_ENABLED = "0"
+      childEnv.OPENCODE_BUN_RELAY = "0"
+      // Create this slot's identity through that slot's own egress when it
+      // has one: the gateway binds session -> project at admission, so the
+      // fresh pair should be minted through the same bucket it belongs to.
+      if (proxy) {
+        childEnv.HTTP_PROXY = proxy
+        childEnv.HTTPS_PROXY = proxy
+        childEnv.http_proxy = proxy
+        childEnv.https_proxy = proxy
+      } else if (clearDeadProxy) {
+        // The fallback attempt must not inherit the same dead endpoint as the
+        // process's default proxy; other inherited egress stays untouched.
+        for (const k of [
+          "HTTP_PROXY",
+          "HTTPS_PROXY",
+          "http_proxy",
+          "https_proxy",
+          "ALL_PROXY",
+          "all_proxy",
+        ]) {
+          if (sameProxy(childEnv[k], clearDeadProxy)) delete childEnv[k]
+        }
+      }
+      // The opencode CLI resolves the project directory from PWD, not from
+      // the child's cwd. The server process exports PWD=<harness project>
+      // (here /sdcard/Yoyo), so an inherited PWD makes the child create its
+      // session in the harness project - where the harvester refuses to look.
+      // Point PWD at the scratch dir so the minted session lands in its own
+      // project.
+      childEnv.PWD = attemptDir
+      childEnv.OLDPWD = attemptDir
+      // --standalone is mandatory: without it `opencode run` attaches to the
+      // app's background service, so the new session is created in the
+      // SERVICE's project dir (/sdcard/Yoyo) instead of the scratch dir - and
+      // the harvester filters that dir out, so the mint could never find its
+      // own session. With --standalone the child runs its own server rooted
+      // at the scratch dir, so the session id + project id are a fresh,
+      // eligible pair.
+      //
+      // The runtime is resolved, not hardcoded: the old build pointed at the
+      // Android lab's /root/.opencode/bin/opencode, which exists nowhere else.
+      const bin = runtimeBin()
+      const mintArgs = ["run", "--standalone", prompt ?? MINT_PROMPT]
+      const cmd =
+        process.platform === "win32" && bin.toLowerCase().endsWith(".cmd")
+          ? ["cmd.exe", "/c", bin, ...mintArgs]
+          : [bin, ...mintArgs]
+      const proc = Bun.spawn(cmd, {
+        cwd: attemptDir,
+        stdout: "pipe",
+        stderr: "pipe",
+        stdin: "ignore",
+        env: childEnv,
+      })
+      let childTail = ""
+      const childOut = proc.stdout.getReader()
+      const drain = (async () => {
+        try {
+          for (;;) {
+            const { done, value } = await childOut.read()
+            if (done) break
+            if (value)
+              childTail = (childTail + new TextDecoder().decode(value)).slice(-800)
+          }
+        } catch {
+          /* diagnostics only */
+        }
+      })()
+      // The child only has to CREATE a session - its prompt does not have to
+      // finish, and quite often it cannot: it talks to the same gateway we
+      // are being throttled by, so it sits there waiting for a window that
+      // will not open for hours. Waiting for it made every reset take the
+      // full 150 s timeout (the transcripts show rc=-1, the killed child),
+      // which is longer than the request that asked for the reset can wait -
+      // so the reset never landed in time and the caller got the 503 instead
+      // of an answer.
+      //
+      // So: watch the database for the child's session and stop the child
+      // the moment it appears. The dir filter scopes this wait to THIS mint.
+      let pair: { session: string; project: string } | null = null
+      const deadline = Date.now() + 60_000
+      while (Date.now() < deadline) {
+        await Bun.sleep(1_000)
+        pair = await harvestPair(mintStartedAt, attemptDir)
+        if (pair && pair.session) break
+      }
+      // The child has done its job. Stop it - and everything it started -
+      // before it spends more quota (or keeps a session row around).
+      killProcessTree(proc)
+      const rc = await Promise.race([
+        proc.exited,
+        Bun.sleep(10_000).then(() => -1),
+      ])
+      void drain
+      if (!pair) pair = await harvestPair(mintStartedAt, attemptDir)
+      return { pair, rc, childTail }
+    }
+
+    let attempt = await runAttempt(
+      dir,
+      slotProxy,
+      proxyFellBack ? originalSlotProxy : null,
+    )
+    if (!attempt.pair && !proxyFellBack && originalSlotProxy) {
+      // The slot proxy was up but the child still produced no session: try
+      // once more without it rather than failing the mint outright.
+      logActivity(
+        `[${new Date().toISOString()}] MINT-PROXY attempt for ${key} via ${originalSlotProxy} produced no session - retrying once without the slot proxy`,
+      )
+      attempt = await runAttempt(`${dir}/retry`, null, originalSlotProxy)
+    }
+    const pair = attempt.pair
+    const rc = attempt.rc
+    const childTail = attempt.childTail
     if (pair) {
+      const verified = await verifyMintedPair(pair, key)
+      if (!verified.ok) {
+        logActivity(
+          `[${new Date().toISOString()}] MINT-VERIFY failed for ${key}: ${verified.error ?? "probe failed"} - keeping the previous pair (candidate ${pair.session}, dir=${dir})`,
+        )
+        return {
+          ok: false,
+          rc,
+          session: pair.session,
+          project: pair.project,
+          dir,
+          identity: key,
+          error: verified.error ?? "verification probe failed",
+        }
+      }
       await pinPair(pair, key)
       logActivity(
-        `[${new Date().toISOString()}] PAIR-MINT pinned ${pair.session} for ${key} (rc=${rc}, dir=${dir})`,
+        `[${new Date().toISOString()}] PAIR-MINT pinned ${pair.session} for ${key} (rc=${rc}, dir=${dir}${verified.disabled ? ", verify=off" : ", verified"})`,
       )
       return { ok: true, rc, session: pair.session, project: pair.project, dir, identity: key }
     }
@@ -2844,6 +3186,16 @@ async function doMint(
   } catch (e) {
     logActivity(`[${new Date().toISOString()}] PAIR-MINT failed for ${key}: ${String(e).slice(0, 200)}`)
     return { ok: false, identity: key, error: String(e).slice(0, 300) }
+  } finally {
+    // Scratch dirs are per-mint; remove this one whether it succeeded or not
+    // so /mint does not accumulate thousands of empty folders.
+    if (dir) {
+      try {
+        rmSync(dir, { recursive: true, force: true })
+      } catch {
+        /* a stray dir is pruned by pruneMintDirs later */
+      }
+    }
   }
 }
 
@@ -3006,29 +3358,87 @@ function startServer(): void {
         try {
         const url = new URL(req.url)
         if (req.method === "GET" && url.pathname === "/relay-health") {
+          // Per-slot identities: each owned tunnel slot has its own
+          // session/project pair, minted/refilled independently of siblings.
+          // The health row carries enough state to see which slot is healthy,
+          // rotating, minting, or stuck without reading the logs.
+          const keys = new Set<IdentityKey>(["default"])
+          for (const l of egressLegs()) keys.add(identityKeyForLeg(l.name))
+          const identities = await Promise.all(
+            [...keys].map(async (key) => {
+              const pair = identityPair(key)
+              const slot = key.startsWith("slot-") ? Number(key.slice(5)) : null
+              const ownPair = readPairFor(key)
+              const leg = slot !== null ? legForIdentityKey(key) : null
+              let pinnedAt: number | null = null
+              if (ownPair) {
+                try {
+                  pinnedAt = Math.round(statSync(identityFiles(key).session).mtimeMs)
+                } catch {
+                  /* disappeared between read and stat */
+                }
+              }
+              let probe:
+                | (LegProbe & { at: number })
+                | (LegProbe & { at: number; leg: Egress; proxy: string | null })
+                | undefined =
+                leg &&
+                (legProbe.get(leg.name) ??
+                  (reserveProbe?.leg === leg.name ? reserveProbe : undefined))
+              const proxyReachable = leg?.proxy
+                ? await proxyUrlReachable(leg.proxy)
+                : null
+              // The startup probe can run while a just-restarted tunnel is
+              // still coming up. Refresh a missing/stale failure on demand
+              // (at most every 15 s) so health carries the live exit IP.
+              if (
+                leg &&
+                leg.proxy &&
+                proxyReachable &&
+                (!probe || (!probe.ok && Date.now() - probe.at > 15_000))
+              ) {
+                const fresh = await probeLeg(leg.name, 2_000)
+                const entry = { ...fresh, at: Date.now() }
+                if (leg.reserve) {
+                  reserveProbe = { ...entry, leg: leg.name, proxy: leg.proxy }
+                  probe = reserveProbe
+                } else {
+                  legProbe.set(leg.name, entry)
+                  probe = entry
+                }
+              }
+              return {
+                identity: key,
+                slot,
+                leg: leg?.name ?? null,
+                session: pair.session,
+                project: pair.project,
+                own: ownPair !== null,
+                pinnedAt,
+                identityAgeSeconds:
+                  pinnedAt !== null
+                    ? Math.max(0, Math.round((Date.now() - pinnedAt) / 1000))
+                    : null,
+                minting: identityMintInFlight.has(key),
+                mintedAt: lastMintFinishedAt.get(key) ?? null,
+                lastMint: lastMintOutcome.get(key) ?? null,
+                lastRotatedAt: leg ? (legRepairedAt.get(leg.name) ?? null) : null,
+                rotationInFlight: leg ? pendingRotations.has(leg.name) : false,
+                exitIp: probe?.ip ?? null,
+                proxyReachable,
+              }
+            }),
+          )
           return Response.json({
             ok: true,
             hits: hits,
             session: sessionID(),
-            // Per-slot identities: each owned tunnel slot has its own
-            // session/project pair, minted/refilled independently of siblings.
-            identities: (() => {
-              const keys = new Set<IdentityKey>(["default"])
-              for (const l of egressLegs()) keys.add(identityKeyForLeg(l.name))
-              return [...keys].map((key) => {
-                const pair = identityPair(key)
-                const slot = key.startsWith("slot-") ? Number(key.slice(5)) : null
-                return {
-                  identity: key,
-                  slot,
-                  session: pair.session,
-                  project: pair.project,
-                  own: readPairFor(key) !== null,
-                  minting: identityMintInFlight.has(key),
-                  mintedAt: lastMintFinishedAt.get(key) ?? null,
-                }
-              })
-            })(),
+            identities,
+            mints: {
+              running: mintsRunning,
+              queued: mintQueue.length,
+              max: MINT_MAX_CONCURRENT,
+            },
             pid: process.pid,
             port: PORT,
             bind: BIND,
@@ -3046,6 +3456,8 @@ function startServer(): void {
               slot: l.slot,
               owned: l.owned,
               identity: identityKeyForLeg(l.name),
+              lastRotatedAt: legRepairedAt.get(l.name) ?? null,
+              rotationInFlight: pendingRotations.has(l.name),
               // A drained bucket is quarantined until the gateway's own clock
               // says it is back - and refilled in the background meanwhile.
               spent: isLegSpent(l.name),
@@ -3129,9 +3541,11 @@ function startServer(): void {
         if (req.method === "GET" && url.pathname === "/relay-harvest") {
           // Pin the newest eligible session/project pair without minting.
           // ?slot=N pins it as that slot's identity; absent = legacy global.
-          const slotRaw = url.searchParams.get("slot")
-          const slotNum = slotRaw !== null && slotRaw.trim() !== "" ? Number(slotRaw) : NaN
-          const key = identityKeyForSlot(Number.isFinite(slotNum) ? slotNum : null)
+          const slotParsed = parseSlotInput(url.searchParams.get("slot"))
+          if (!slotParsed.ok) {
+            return Response.json({ ok: false, error: slotParsed.error }, { status: 400 })
+          }
+          const key = identityKeyForSlot(slotParsed.slot)
           const pair = await harvestPair()
           if (pair) {
             try {
@@ -3158,10 +3572,11 @@ function startServer(): void {
           if (url.searchParams.get("force") === "1") force = true
           // ?slot=N mints ONLY that slot's identity (created over that slot's
           // egress) and leaves every other slot's pair untouched.
-          const slotQuery = url.searchParams.get("slot")
-          if (slotQuery !== null && slotQuery.trim() !== "" && Number.isFinite(Number(slotQuery))) {
-            slot = Number(slotQuery)
+          const querySlot = parseSlotInput(url.searchParams.get("slot"))
+          if (!querySlot.ok) {
+            return Response.json({ ok: false, error: querySlot.error }, { status: 400 })
           }
+          slot = querySlot.slot
           try {
             const b = (await req.json()) as { prompt?: string; force?: boolean; slot?: number | string }
             if (typeof b?.prompt === "string") prompt = b.prompt
@@ -3169,8 +3584,20 @@ function startServer(): void {
             // identity NOW (a reset of the limit, or a manual `sajilo mint`).
             if (b?.force === true) force = true
             if (b?.slot !== undefined && b?.slot !== null && `${b.slot}`.trim() !== "") {
-              const n = Number(b.slot)
-              if (Number.isFinite(n)) slot = n
+              const bodySlot = parseSlotInput(b.slot)
+              if (!bodySlot.ok) {
+                return Response.json({ ok: false, error: bodySlot.error }, { status: 400 })
+              }
+              if (slot !== null && bodySlot.slot !== slot) {
+                return Response.json(
+                  {
+                    ok: false,
+                    error: `slot ${bodySlot.slot} in body conflicts with slot ${slot} in query`,
+                  },
+                  { status: 400 },
+                )
+              }
+              slot = bodySlot.slot
             }
           } catch {
             /* empty body is fine */
@@ -3218,12 +3645,11 @@ function startServer(): void {
             // https://opencode.ai/inference/openai/v1/chat/completions with
             // the CLI-exact header fingerprint. No transform. No history.
             const raw = await req.text()
-            const dbgSlotRaw = url.searchParams.get("slot")
-            const dbgSlot =
-              dbgSlotRaw !== null && dbgSlotRaw.trim() !== "" && Number.isFinite(Number(dbgSlotRaw))
-                ? Number(dbgSlotRaw)
-                : null
-            const dbgKey = identityKeyForSlot(dbgSlot)
+            const dbgSlot = parseSlotInput(url.searchParams.get("slot"))
+            if (!dbgSlot.ok) {
+              return Response.json({ error: dbgSlot.error }, { status: 400 })
+            }
+            const dbgKey = identityKeyForSlot(dbgSlot.slot)
             const sess = sessionID(dbgKey)
             const proj = projectID(dbgKey)
             const headers = new Headers()
@@ -3319,8 +3745,13 @@ function startServer(): void {
         // the headers another slot is using.
         const buildHeaders = (egress?: Egress) => {
           const key = identityKeyForLeg(egress)
-          const sess = sessionID(key)
-          const proj = projectID(key)
+          // A post-mint verification probe supplies a candidate pair through a
+          // one-shot token; use it in place of the slot's live pair so a bad
+          // mint is tested before it is ever pinned.
+          const verifyToken = req.headers.get("x-sajilo-verify-pair")
+          const candidate = verifyToken ? verifyPairs.get(verifyToken) : undefined
+          const sess = candidate?.session ?? sessionID(key)
+          const proj = candidate?.project ?? projectID(key)
           const headers = new Headers()
           headers.set("authorization", "Bearer public")
           headers.set("content-type", "application/json")
@@ -3333,7 +3764,8 @@ function startServer(): void {
           headers.set("x-session-id", sess)
           req.headers.forEach((v, k) => {
             const kk = k.toLowerCase()
-            if (isHop(kk) || isInject(kk) || isStrip(kk) || headers.has(kk)) return
+            if (isHop(kk) || isInject(kk) || isStrip(kk) || kk.startsWith("x-sajilo-")) return
+            if (headers.has(kk)) return
             if (v && v.length > 0) headers.set(kk, v)
           })
           return headers
@@ -3346,18 +3778,18 @@ function startServer(): void {
         // meters. A hand-built request is not: the gateway drops it at the
         // socket (ECONNRESET), which reads as "leg broken" and would rotate a
         // healthy tunnel.
-        const probeLeg = req.headers.get("x-sajilo-probe-leg")
-        if (isChat && probeLeg && egressLegByName(probeLeg as Egress)) {
+        const probeLegName = req.headers.get("x-sajilo-probe-leg")
+        if (isChat && probeLegName && egressLegByName(probeLegName as Egress)) {
           const pinned = await fetchUpstream(
             target,
             {
               method: "POST",
-              headers: buildHeaders(probeLeg as Egress),
+              headers: buildHeaders(probeLegName as Egress),
               body: transformed,
               // @ts-expect-error bun extension: keep the SSE pipe alive
               duplex: "half",
             },
-            probeLeg as Egress,
+            probeLegName as Egress,
           )
           return pinned
         }
