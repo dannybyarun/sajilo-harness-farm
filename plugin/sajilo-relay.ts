@@ -1152,10 +1152,20 @@ function instanceRoot(): string {
 function instanceUsqueRotator(): string | undefined {
   const root = instanceRoot()
   if (!root) return undefined
-  const p =
-    process.platform === "win32"
-      ? `${root}/bin/usque-rotate.cmd`
-      : `${root}/bin/warp-rotate.sh`
+  // Windows always uses usque-rotate.cmd. On unix, a usque-rotate.cmd that is
+  // the bash shim (an instance like the Ampere box, whose slot-aware rotator
+  // is usque-rotate.sh) wins over the farm's warp-rotate.sh; otherwise use
+  // warp-rotate.sh, the rotator a fresh unix install ships.
+  const cmd = `${root}/bin/usque-rotate.cmd`
+  if (process.platform === "win32") return existsSync(cmd) ? cmd : undefined
+  if (existsSync(cmd)) {
+    try {
+      if (readFileSync(cmd, "utf8").includes("usque-rotate.sh")) return cmd
+    } catch {
+      /* fall through to warp-rotate.sh */
+    }
+  }
+  const p = `${root}/bin/warp-rotate.sh`
   return existsSync(p) ? p : undefined
 }
 
@@ -3339,7 +3349,14 @@ function startServer(): void {
             // egress. A dead proxy (usque down, port drifted, rotation in
             // flight) must not kill the request - the native egress is an
             // independent quota bucket and can still serve it.
-            for (const egress of egressLadder()) {
+            //
+            // The ladder is read ONCE per attempt. Reading it again inside the
+            // loop made the "is there another leg?" test disagree with the
+            // legs actually being walked: a leg that had just been quarantined
+            // dropped out of the ladder mid-walk.
+            const ladder = egressLadder()
+            for (let i = 0; i < ladder.length; i++) {
+              const egress = ladder[i]
               lastEgress = egress
               try {
                 resp = await fetchUpstream(
@@ -3361,7 +3378,7 @@ function startServer(): void {
                 // that the model is. The next leg is a different exit IP (its
                 // own bucket) and can still have room, so keep climbing the
                 // ladder instead of answering the 429.
-                if (resp.status === 429 && egress !== "direct" && egressLadder().length > 1) {
+                if (resp.status === 429 && egress !== "direct" && ladder.length > 1) {
                   logActivity(
                     `[${new Date().toISOString()}] SPIN 429 via the ${egress} egress (${wanted}): that bucket is drained - trying the next egress`,
                   )
@@ -3375,6 +3392,16 @@ function startServer(): void {
                   const wasSpent = isLegSpent(egress)
                   markLegSpent(egress, legRefill)
                   if (!wasSpent) refillSpentLeg(egress)
+                  // The LAST leg keeps its 429: fall out of the ladder with it
+                  // so the handler below runs. That handler is the one that
+                  // sets quotaDrought (which starts the background rotate AND
+                  // re-mint loop) and waits for a refill. Swallowing it - as
+                  // this branch used to - left `resp` null, looped straight
+                  // back to the top, and the drought flag never flipped: the
+                  // relay rotated exit IPs forever inside one egress identity
+                  // while the identity mint, the only thing that actually
+                  // changes the metered bucket, never ran once.
+                  if (i === ladder.length - 1) break
                   try {
                     await resp.body?.cancel()
                   } catch {

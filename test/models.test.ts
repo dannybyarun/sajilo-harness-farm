@@ -190,9 +190,9 @@ describe("freeModelList", () => {
       "beam-free": model(1_048_576, 131_072, "Beam"),
     }
     const list = relay.freeModelList(models)
-    expect(list.filter((m) => m.id === "deepseek-v4.1-flash-free")).toHaveLength(1)
-    expect(list[0].id).toBe("deepseek-v4.1-flash-free")
-    const beam = list.find((m) => m.id === "beam-free")!
+    expect(list.filter((m) => m.id === "deepseek-v4.1-flash")).toHaveLength(1)
+    expect(list[0].id).toBe("deepseek-v4.1-flash")
+    const beam = list.find((m) => m.id === "beam")!
     expect(beam.context_length).toBe(1_048_576)
     expect(beam.max_completion_tokens).toBe(131_072)
     for (const entry of list) {
