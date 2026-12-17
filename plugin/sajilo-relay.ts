@@ -3177,6 +3177,36 @@ function startServer(): void {
           }
           return Response.json(await mintOnce(prompt, force, identityKeyForSlot(slot)))
         }
+        if (req.method === "POST" && url.pathname === "/relay-quarantine-clear") {
+          // A full reset (reset-now) rotates the tunnels and re-mints the
+          // identity, then calls this to drop the in-process drain marks
+          // without restarting the relay - a streaming turn is never cut.
+          let leg: string | undefined
+          try {
+            const b = (await req.json()) as { leg?: string }
+            if (typeof b?.leg === "string" && b.leg) leg = b.leg
+          } catch {
+            /* empty body is fine */
+          }
+          const cleared: string[] = []
+          if (leg) {
+            if (spentLegs.delete(leg)) cleared.push(leg)
+            legDrainStrikes.delete(leg)
+            legFailures.delete(leg)
+            legRepairedAt.delete(leg)
+          } else {
+            for (const k of spentLegs.keys()) cleared.push(k)
+            spentLegs.clear()
+            legDrainStrikes.clear()
+            legFailures.clear()
+            legRepairedAt.clear()
+            quotaDrought = false
+          }
+          logActivity(
+            `[${new Date().toISOString()}] QUARANTINE-CLEAR ${leg ?? "all"}: cleared ${cleared.length ? cleared.join(",") : "nothing"}`,
+          )
+          return Response.json({ ok: true, leg: leg ?? null, cleared, spent: [...spentLegs.keys()] })
+        }
         // Two ways in, so any OpenAI-compatible client works out of the box:
         //   /openai/v1/...  the canonical path
         //   /v1/...         what every SDK appends to a base_url
